@@ -18,6 +18,10 @@ const SILENCE_MS = 1200;
 const RESTART_DELAY_MS = 200;
 // chat() 发出后未收到数字人说话/结束回调的兜底解锁时长。
 const AGENT_TIMEOUT_MS = 8000;
+// 数字人首帧就绪后延迟多久开启本地小窗，避免抢占首帧带宽。
+const LOCAL_START_DELAY_MS = 500;
+// 连接超过该时长仍无视频轨道则提示用户重连（不直接结束通话）。
+const CONNECT_TIMEOUT_MS = 20000;
 
 // 浏览器语音识别（SpeechRecognition / webkitSpeechRecognition）的最小类型，
 // 避免依赖可能缺失的 lib.dom 定义。
@@ -64,6 +68,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const [agentPhase, setAgentPhase] = useState<AgentPhase>("idle");
   const [agentError, setAgentError] = useState("");
   const [localError, setLocalError] = useState("");
+  const [connectTimedOut, setConnectTimedOut] = useState(false);
   const [autoMode, setAutoMode] = useState(false);
   const [swapped, setSwapped] = useState(false);
 
@@ -80,9 +85,12 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const agentSpeakingRef = useRef(false);
   const pendingResponseRef = useRef(false);
   const facingRef = useRef<"user" | "environment">("user");
+  const firstFrameRef = useRef(false);
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const agentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const connectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const localStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const agentId = room?.agent_id?.trim() || defaultAgentId;
 
@@ -173,14 +181,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, room?.status, roomCode]);
 
-  // 进入房间即开启本地摄像头小窗预览（低分辨率，不推流，无需麦克风）。
-  useEffect(() => {
-    if (phase !== "live") return;
-    void startLocalPreview();
-    return () => stopLocalPreview();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase]);
-
+  // 本地小窗不再随进入房间立即开启：等数字人首帧就绪后错峰启动，避免抢占首帧带宽。
   // 离开页面时兜底释放数字人连接、语音识别与本地轨道。
   useEffect(() => {
     return () => {
@@ -199,9 +200,13 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
     if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
     if (agentTimerRef.current) clearTimeout(agentTimerRef.current);
+    if (connectTimerRef.current) clearTimeout(connectTimerRef.current);
+    if (localStartTimerRef.current) clearTimeout(localStartTimerRef.current);
     silenceTimerRef.current = null;
     restartTimerRef.current = null;
     agentTimerRef.current = null;
+    connectTimerRef.current = null;
+    localStartTimerRef.current = null;
   }
 
   function abortRecognition() {
@@ -224,12 +229,17 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     setSyncedAt(Date.now());
   }
 
-  // 低功耗采集本地前置摄像头（320x240/15fps），把算力让给全屏数字人画面。
+  // 最低功耗采集本地前置摄像头（240x320/12fps），把算力与带宽全留给全屏数字人画面。
   async function startLocalPreview() {
     stopLocalPreview();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: facingRef.current, width: 320, height: 240, frameRate: 15 },
+        video: {
+          facingMode: facingRef.current,
+          width: { ideal: 240 },
+          height: { ideal: 320 },
+          frameRate: { max: 12 },
+        },
         audio: false,
       });
       localStreamRef.current = stream;
@@ -415,6 +425,8 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     clearTimers();
     pendingResponseRef.current = false;
     agentSpeakingRef.current = false;
+    firstFrameRef.current = false;
+    setConnectTimedOut(false);
     if (manager) await manager.disconnect().catch(() => undefined);
     if (agentVideoRef.current) agentVideoRef.current.srcObject = null;
     setAgentPhase("idle");
@@ -443,9 +455,13 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       return;
     }
     setAgentError("");
+    setConnectTimedOut(false);
+    firstFrameRef.current = false;
     setAgentPhase("connecting");
     // 先在用户手势内立即播放，解锁音频上下文，再连接，减少首帧与音频缓冲延迟。
     void agentVideoRef.current?.play().catch(() => undefined);
+    // 优先连接数字人视频流；超时未拿到轨道则提示重连（不结束通话）。
+    armConnectTimeout();
     try {
       const sdk = await import("@d-id/client-sdk");
       let manager = agentRef.current;
@@ -455,6 +471,18 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
           callbacks: {
             onSrcObjectReady: (stream) => {
               if (agentVideoRef.current) agentVideoRef.current.srcObject = stream;
+              // 收到数字人首帧：撤销连接超时，并错峰启动本地小窗，避免抢占首帧带宽。
+              firstFrameRef.current = true;
+              if (connectTimerRef.current) {
+                clearTimeout(connectTimerRef.current);
+                connectTimerRef.current = null;
+              }
+              setConnectTimedOut(false);
+              if (localStartTimerRef.current) clearTimeout(localStartTimerRef.current);
+              localStartTimerRef.current = setTimeout(() => {
+                localStartTimerRef.current = null;
+                if (!closedRef.current) void startLocalPreview();
+              }, LOCAL_START_DELAY_MS);
             },
             onConnectionStateChange: (state) => {
               if (state === sdk.ConnectionState.Connected) setAgentPhase("connected");
@@ -487,9 +515,32 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       startListening();
       await agentVideoRef.current?.play().catch(() => undefined);
     } catch (error) {
+      if (connectTimerRef.current) {
+        clearTimeout(connectTimerRef.current);
+        connectTimerRef.current = null;
+      }
       setAgentPhase("idle");
       setAgentError(error instanceof Error ? error.message : "连接数字人失败");
     }
+  }
+
+  // 连接超时兜底：20 秒仍无视频轨道则居中提示“点击重新连接”，而不是直接结束通话。
+  function armConnectTimeout() {
+    if (connectTimerRef.current) clearTimeout(connectTimerRef.current);
+    connectTimerRef.current = setTimeout(() => {
+      connectTimerRef.current = null;
+      if (!firstFrameRef.current && !closedRef.current) setConnectTimedOut(true);
+    }, CONNECT_TIMEOUT_MS);
+  }
+
+  // 一键原地重连：断开旧连接后重新走连接流程。
+  async function retryConnect() {
+    setConnectTimedOut(false);
+    const manager = agentRef.current;
+    agentRef.current = null;
+    if (manager) await manager.disconnect().catch(() => undefined);
+    if (agentVideoRef.current) agentVideoRef.current.srcObject = null;
+    await startAgent();
   }
 
   if (phase === "loading") {
@@ -538,6 +589,20 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
         </div>
       ) : null}
 
+      {/* 连接超时：居中提示一键原地重连，而非直接结束通话 */}
+      {connectTimedOut && !connected ? (
+        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-5 bg-black/55 px-6 text-center">
+          <p className="text-sm text-white/85">网络波动，未能连上数字人画面</p>
+          <button
+            type="button"
+            onClick={() => void retryConnect()}
+            className="rounded-full bg-emerald-500 px-7 py-3 text-base font-medium text-white shadow-lg transition active:scale-95"
+          >
+            点击重新连接
+          </button>
+        </div>
+      ) : null}
+
       {/* 底部居中：微信风格圆形悬浮按钮 */}
       <div className="absolute inset-x-0 bottom-0 flex items-end justify-center gap-10 pb-10">
         {connected ? (
@@ -557,7 +622,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
               <IconFlip />
             </RoundButton>
           </>
-        ) : (
+        ) : connectTimedOut ? null : (
           <button
             type="button"
             onClick={() => void startAgent()}
