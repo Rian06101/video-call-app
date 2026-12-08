@@ -53,12 +53,12 @@ function applyInlineVideoAttrs(container: HTMLElement | null, mute: boolean) {
   });
 }
 
-// 分批重试，等 React 渲染出远端容器后再 play()，避免拿不到 DOM 导致远端一直黑屏。
+// 用 requestAnimationFrame 重试，等 React 渲染出远端容器后立即 play()，尽量不引入额外延迟。
 function playRemoteVideo(uid: string, track: IRemoteVideoTrack, attempt = 0) {
   const container = document.getElementById(`remote-${uid}`);
   if (!container) {
-    if (attempt < 20) {
-      window.setTimeout(() => playRemoteVideo(uid, track, attempt + 1), 50);
+    if (attempt < 10) {
+      window.requestAnimationFrame(() => playRemoteVideo(uid, track, attempt + 1));
     }
     return;
   }
@@ -89,6 +89,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const [micId, setMicId] = useState("");
   const [switching, setSwitching] = useState<"cam" | "mic" | "">("");
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [progress, setProgress] = useState("");
 
   const roomRef = useRef<Room | null>(null);
   const sessionRef = useRef<CallSession | null>(null);
@@ -154,28 +155,8 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     if (!codeValid || !supabaseReady) return;
 
     const supabase = getSupabaseBrowser();
-    let cancelled = false;
 
-    async function load() {
-      const { data, error } = await supabase.from("rooms").select("*").eq("room_code", roomCode).maybeSingle();
-      if (cancelled) return;
-      if (error) {
-        setMessage(error.message);
-        setPhase("blocked");
-        return;
-      }
-      const next = parseRoom(data);
-      if (!next || isRoomClosed(next.status, next.remaining_seconds)) {
-        setMessage(BLOCKED);
-        setPhase("blocked");
-        return;
-      }
-      applyRoom(next);
-      setPhase("live");
-    }
-
-    void load();
-
+    // 只建立 Realtime 订阅（暂停/加时/踢出）；初始房间信息由 Token 接口一并返回，避免多一轮查询。
     const channel = supabase
       .channel(`room-${roomCode}`)
       .on(
@@ -193,7 +174,6 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       .subscribe();
 
     return () => {
-      cancelled = true;
       void supabase.removeChannel(channel);
     };
     // 只在进入页面时建立监听。shutdown / applyRoom 读取的是 ref。
@@ -201,98 +181,149 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   }, [codeValid, roomCode, supabaseReady]);
 
   useEffect(() => {
-    if (phase !== "live" || closedRef.current) return;
+    if (!codeValid || !supabaseReady || closedRef.current) return;
 
     let cancelled = false;
     const remoteTracks = remoteVideoTracksRef.current;
 
+    // 直连超时后切换声网云代理（强制 TLS 443）兜底重连，避免 UDP 探测长时间卡住。
+    async function connectWithProxyFallback(
+      client: IAgoraRTCClient,
+      appId: string,
+      channel: string,
+      token: string,
+      uid: number,
+    ) {
+      const direct = client.join(appId, channel, token, uid);
+      const result = await Promise.race([
+        direct.then(() => "ok" as const),
+        new Promise<"timeout">((resolve) => {
+          window.setTimeout(() => resolve("timeout"), 8000);
+        }),
+      ]);
+      if (result === "ok") return;
+      setProgress("网络受限，正在切换云代理…");
+      void direct.catch(() => undefined);
+      await client.leave().catch(() => undefined);
+      client.startProxyServer(5);
+      await client.join(appId, channel, token, uid);
+    }
+
     async function join() {
       const uid = Math.floor(Math.random() * 1_000_000_000) + 1;
-      const tokenResponse = await fetch("/api/agora-token", {
+
+      setProgress("正在获取通话凭证…");
+
+      // ① 并行：后端（房间校验 + Token）与 Agora SDK 加载，互不等待。
+      const agoraPromise = import("agora-rtc-sdk-ng").then((mod) => mod.default);
+      const tokenPromise = fetch("/api/agora-token", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ roomCode, uid }),
+      }).then(async (response) => {
+        const body = (await response.json()) as {
+          token?: string;
+          appId?: string;
+          uid?: number;
+          room?: unknown;
+          error?: string;
+        };
+        if (!response.ok || !body.token || !body.appId || !body.uid) {
+          throw new Error(body.error || "获取通话 Token 失败");
+        }
+        return { token: body.token, appId: body.appId, uid: body.uid, room: body.room };
       });
-      const tokenBody = (await tokenResponse.json()) as {
-        token?: string;
-        appId?: string;
-        uid?: number;
-        error?: string;
-      };
-      if (!tokenResponse.ok || !tokenBody.token || !tokenBody.appId || !tokenBody.uid) {
-        throw new Error(tokenBody.error || "获取通话 Token 失败");
-      }
-      if (cancelled || closedRef.current) return;
 
-      const AgoraRTC = (await import("agora-rtc-sdk-ng")).default;
+      const AgoraRTC = await agoraPromise;
       agoraRef.current = AgoraRTC;
       if (cancelled || closedRef.current) return;
 
-      const client = AgoraRTC.createClient({ mode: "rtc", codec: "vp8" });
+      // ② 不等 Token 返回，立即开始采集；前置摄像头 + 640x480/24fps 加快首帧编码。
+      setProgress("正在开启摄像头与麦克风…");
+      const tracksPromise = AgoraRTC.createMicrophoneAndCameraTracks(
+        {},
+        {
+          facingMode: "user",
+          encoderConfig: { width: 640, height: 480, frameRate: 24, bitrateMax: 700 },
+        },
+      );
+
+      let published = false;
+      let client: IAgoraRTCClient | null = null;
       let joinedChannel = false;
 
-      // 移动端自动播放被拦截时，提示用户点击恢复画面。
-      AgoraRTC.onAutoplayFailed = () => {
-        setAutoplayBlocked(true);
-      };
-
-      client.on("user-published", async (user, mediaType) => {
-        await client.subscribe(user, mediaType);
-        const remoteUid = String(user.uid);
-        if (mediaType === "video" && user.videoTrack) {
-          remoteVideoTracksRef.current.set(remoteUid, user.videoTrack);
-          setRemotes((current) => {
-            const without = current.filter((item) => item.uid !== remoteUid);
-            return [...without, { uid: remoteUid, hasVideo: true }];
-          });
-          playRemoteVideo(remoteUid, user.videoTrack);
-        }
-        if (mediaType === "audio") {
-          user.audioTrack?.play();
-        }
-      });
-      client.on("user-unpublished", (user, mediaType) => {
-        if (mediaType !== "video") return;
-        const remoteUid = String(user.uid);
-        remoteVideoTracksRef.current.delete(remoteUid);
-        setRemotes((current) => current.filter((item) => item.uid !== remoteUid));
-      });
-      client.on("user-left", (user) => {
-        const remoteUid = String(user.uid);
-        remoteVideoTracksRef.current.delete(remoteUid);
-        setRemotes((current) => current.filter((item) => item.uid !== remoteUid));
-      });
-
       try {
-        await client.join(tokenBody.appId, roomCode, tokenBody.token, tokenBody.uid);
+        const tokenBody = await tokenPromise;
+
+        const nextRoom = parseRoom(tokenBody.room);
+        if (nextRoom) applyRoom(nextRoom);
+        if (cancelled || closedRef.current) return;
+
+        setPhase("live");
+
+        client = AgoraRTC.createClient({ mode: "rtc", codec: "vp8" });
+        const activeClient = client;
+
+        // 移动端自动播放被拦截时，提示用户点击恢复画面。
+        AgoraRTC.onAutoplayFailed = () => {
+          setAutoplayBlocked(true);
+        };
+
+        activeClient.on("user-published", async (user, mediaType) => {
+          await activeClient.subscribe(user, mediaType);
+          const remoteUid = String(user.uid);
+          if (mediaType === "video" && user.videoTrack) {
+            remoteVideoTracksRef.current.set(remoteUid, user.videoTrack);
+            setRemotes((current) => {
+              const without = current.filter((item) => item.uid !== remoteUid);
+              return [...without, { uid: remoteUid, hasVideo: true }];
+            });
+            setProgress("");
+            playRemoteVideo(remoteUid, user.videoTrack);
+          }
+          if (mediaType === "audio") {
+            user.audioTrack?.play();
+          }
+        });
+        activeClient.on("user-unpublished", (user, mediaType) => {
+          if (mediaType !== "video") return;
+          const remoteUid = String(user.uid);
+          remoteVideoTracksRef.current.delete(remoteUid);
+          setRemotes((current) => current.filter((item) => item.uid !== remoteUid));
+        });
+        activeClient.on("user-left", (user) => {
+          const remoteUid = String(user.uid);
+          remoteVideoTracksRef.current.delete(remoteUid);
+          setRemotes((current) => current.filter((item) => item.uid !== remoteUid));
+        });
+
+        setProgress("正在加入频道…");
+        await connectWithProxyFallback(activeClient, tokenBody.appId, roomCode, tokenBody.token, tokenBody.uid);
         joinedChannel = true;
         if (cancelled || closedRef.current) {
-          await client.leave();
+          await activeClient.leave();
           return;
         }
 
-        const audio = await AgoraRTC.createMicrophoneAudioTrack();
-        let video: ICameraVideoTrack;
-        try {
-          // 手机端优先前置摄像头，避免默认后置或浏览器不支持 facingMode 时黑屏。
-          video = await AgoraRTC.createCameraVideoTrack({ facingMode: "user" });
-        } catch (error) {
-          audio.close();
-          throw error;
-        }
+        // ③ 本地媒体在后台并行采集，就绪后立刻发布并渲染本地预览。
+        setProgress("正在建立音视频通道…");
+        const [audio, video] = await tracksPromise;
         if (cancelled || closedRef.current) {
           audio.close();
+          video.stop();
           video.close();
-          await client.leave();
+          await activeClient.leave();
           return;
         }
 
         // 只在入会时发布一次；后续设备切换与中断恢复走 restartLocalVideo，避免重复 publish 黑屏。
-        await client.publish([audio, video]);
-        sessionRef.current = { client, audio, video };
+        await activeClient.publish([audio, video]);
+        published = true;
+        sessionRef.current = { client: activeClient, audio, video };
         attachTrackEnded(video);
         playLocalVideo();
         setJoined(true);
+        setProgress("");
 
         // 切后台回到前台时，若摄像头轨道被系统回收则重新采集，否则重新挂载预览。
         const onVisibilityChange = () => {
@@ -343,7 +374,17 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
           }
         }
       } catch (error) {
-        if (joinedChannel && !sessionRef.current) {
+        // 失败时释放正在采集的本地轨道，避免摄像头一直亮着。
+        if (!published) {
+          void tracksPromise
+            .then(([audio, video]) => {
+              audio.close();
+              video.stop();
+              video.close();
+            })
+            .catch(() => undefined);
+        }
+        if (client && joinedChannel && !sessionRef.current) {
           await client.leave().catch(() => undefined);
         }
         throw error;
@@ -357,6 +398,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
         void shutdown(BLOCKED);
         return;
       }
+      setPhase("live");
       setMediaError(text);
     });
 
@@ -382,7 +424,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       setJoined(false);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, roomCode]);
+  }, [codeValid, roomCode, supabaseReady]);
 
   // 远端列表变化时重新挂载预览，兜底移动端浏览器在重渲染后移除 <video> 的情况。
   useEffect(() => {
@@ -463,7 +505,10 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     try {
       const previous = session.video;
       detachTrackEnded();
-      const next = await agora.createCameraVideoTrack({ facingMode: "user" });
+      const next = await agora.createCameraVideoTrack({
+        facingMode: "user",
+        encoderConfig: { width: 640, height: 480, frameRate: 24, bitrateMax: 700 },
+      });
       await session.client.unpublish(previous ? [previous] : []);
       previous?.stop();
       previous?.close();
@@ -551,7 +596,11 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   }
 
   if (phase === "loading") {
-    return <main className="flex flex-1 items-center justify-center text-slate-300">正在校验通话链接…</main>;
+    return (
+      <main className="flex flex-1 items-center justify-center text-slate-300">
+        {progress || "正在准备音视频通话…"}
+      </main>
+    );
   }
 
   if (phase === "blocked") {
@@ -590,6 +639,12 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
             管理员已暂停通话，计时已停止。
           </p>
         ) : null}
+        {progress ? (
+          <p className="mt-4 flex items-center gap-2 rounded-2xl bg-indigo-500/15 px-4 py-3 text-indigo-200">
+            <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-300" />
+            {progress}
+          </p>
+        ) : null}
         {mediaError ? <p className="mt-4 rounded-2xl bg-rose-500/15 px-4 py-3 text-rose-200">{mediaError}</p> : null}
         {autoplayBlocked ? (
           <button
@@ -603,10 +658,19 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       </header>
 
       <section className="grid flex-1 gap-4 md:grid-cols-2">
-        <VideoPane title="我" ready={joined} containerRef={localVideoRef} />
+        <VideoPane
+          title="我"
+          ready={joined}
+          placeholder={progress || "正在连接摄像头…"}
+          containerRef={localVideoRef}
+        />
         <div className="flex min-h-72 flex-col gap-4">
           {remotes.length === 0 ? (
-            <VideoPane title="对方" ready={false} placeholder="等待对方加入…" />
+            <VideoPane
+              title="对方"
+              ready={false}
+              placeholder={joined ? "正在接收对方画面…" : progress || "等待对方加入…"}
+            />
           ) : (
             remotes.map((remote) => (
               <div key={remote.uid} className="relative min-h-[260px] flex-1 overflow-hidden rounded-3xl bg-black">

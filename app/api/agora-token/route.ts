@@ -56,7 +56,8 @@ export async function POST(request: Request) {
       expireSeconds,
     );
 
-    return NextResponse.json({ token, appId, uid, channel: room.room_code });
+    // 一次请求同时返回房间信息与 Token，避免前端再单独查一次房间（减少一轮往返）。
+    return NextResponse.json({ token, appId, uid, channel: room.room_code, room });
   } catch (error) {
     const message = error instanceof Error ? error.message : "签发 Token 失败";
     return NextResponse.json({ error: message }, { status: 500 });
