@@ -6,6 +6,7 @@ import type {
   IAgoraRTCClient,
   ICameraVideoTrack,
   IMicrophoneAudioTrack,
+  IRemoteAudioTrack,
   IRemoteVideoTrack,
 } from "agora-rtc-sdk-ng";
 import { displayedSeconds, formatDuration, isRoomClosed } from "@/lib/format";
@@ -89,6 +90,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const [micId, setMicId] = useState("");
   const [switching, setSwitching] = useState<"cam" | "mic" | "">("");
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const [progress, setProgress] = useState("");
 
   const roomRef = useRef<Room | null>(null);
@@ -100,6 +102,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const republishingRef = useRef(false);
   const trackEndedRef = useRef<(() => void) | null>(null);
   const remoteVideoTracksRef = useRef<Map<string, IRemoteVideoTrack>>(new Map());
+  const remoteAudioTracksRef = useRef<Map<string, IRemoteAudioTrack>>(new Map());
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 250);
@@ -185,6 +188,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
 
     let cancelled = false;
     const remoteTracks = remoteVideoTracksRef.current;
+    const remoteAudioTracks = remoteAudioTracksRef.current;
 
     // 直连超时后切换声网云代理（强制 TLS 443）兜底重连，避免 UDP 探测长时间卡住。
     async function connectWithProxyFallback(
@@ -239,9 +243,10 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       if (cancelled || closedRef.current) return;
 
       // ② 不等 Token 返回，立即开始采集；前置摄像头 + 640x480/24fps 加快首帧编码。
+      // 音频开启浏览器硬件级回声消除/降噪/自动增益，防止外放通话时产生回音。
       setProgress("正在开启摄像头与麦克风…");
       const tracksPromise = AgoraRTC.createMicrophoneAndCameraTracks(
-        {},
+        { AEC: true, ANS: true, AGC: true },
         {
           facingMode: "user",
           encoderConfig: { width: 640, height: 480, frameRate: 24, bitrateMax: 700 },
@@ -268,6 +273,10 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
         AgoraRTC.onAutoplayFailed = () => {
           setAutoplayBlocked(true);
         };
+        // 声音自动播放被拦截时，提示用户点击开启声音。
+        AgoraRTC.onAudioAutoplayFailed = () => {
+          setAudioBlocked(true);
+        };
 
         activeClient.on("user-published", async (user, mediaType) => {
           await activeClient.subscribe(user, mediaType);
@@ -281,19 +290,26 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
             setProgress("");
             playRemoteVideo(remoteUid, user.videoTrack);
           }
-          if (mediaType === "audio") {
-            user.audioTrack?.play();
+          if (mediaType === "audio" && user.audioTrack) {
+            // 只播放远端音频；本地麦克风轨道绝不 play()，否则会听到自己的回音。
+            remoteAudioTracksRef.current.set(remoteUid, user.audioTrack);
+            user.audioTrack.play();
           }
         });
         activeClient.on("user-unpublished", (user, mediaType) => {
-          if (mediaType !== "video") return;
           const remoteUid = String(user.uid);
+          if (mediaType === "audio") {
+            remoteAudioTracksRef.current.delete(remoteUid);
+            return;
+          }
+          if (mediaType !== "video") return;
           remoteVideoTracksRef.current.delete(remoteUid);
           setRemotes((current) => current.filter((item) => item.uid !== remoteUid));
         });
         activeClient.on("user-left", (user) => {
           const remoteUid = String(user.uid);
           remoteVideoTracksRef.current.delete(remoteUid);
+          remoteAudioTracksRef.current.delete(remoteUid);
           setRemotes((current) => current.filter((item) => item.uid !== remoteUid));
         });
 
@@ -408,11 +424,14 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       deviceCleanupRef.current = null;
       if (agoraRef.current) {
         agoraRef.current.onAutoplayFailed = undefined;
+        agoraRef.current.onAudioAutoplayFailed = undefined;
       }
       agoraRef.current = null;
       remoteTracks.clear();
+      remoteAudioTracks.clear();
       republishingRef.current = false;
       setAutoplayBlocked(false);
+      setAudioBlocked(false);
       const session = sessionRef.current;
       sessionRef.current = null;
       if (!session) return;
@@ -530,6 +549,14 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     playLocalVideo();
     remoteVideoTracksRef.current.forEach((track, uid) => {
       playRemoteVideo(uid, track);
+    });
+  }
+
+  // 用户手势后重新播放所有远端音频（声音自动播放被拦截时使用）。
+  function resumeAudio() {
+    setAudioBlocked(false);
+    remoteAudioTracksRef.current.forEach((track) => {
+      track.play();
     });
   }
 
@@ -653,6 +680,15 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
             className="mt-4 w-full rounded-2xl bg-indigo-500 px-4 py-3 text-center font-medium text-white transition hover:bg-indigo-400"
           >
             点击恢复画面
+          </button>
+        ) : null}
+        {audioBlocked ? (
+          <button
+            type="button"
+            onClick={resumeAudio}
+            className="mt-4 w-full rounded-2xl bg-emerald-500 px-4 py-3 text-center font-medium text-white transition hover:bg-emerald-400"
+          >
+            点击开启声音
           </button>
         ) : null}
       </header>
