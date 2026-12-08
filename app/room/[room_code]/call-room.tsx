@@ -12,8 +12,12 @@ type AgentPhase = "idle" | "connecting" | "connected";
 
 const BLOCKED = INVALID_LINK_MESSAGE;
 const SPEECH_LANG = "zh-CN";
-// 客户停顿多久算“说完一句”，用于触发自动发送。
+// 客户停顿超过该时长即强制截断发送，不再等浏览器返回 isFinal。
 const SILENCE_MS = 1200;
+// 语音识别被浏览器静默结束后，延迟多久自动重启（看门狗）。
+const RESTART_DELAY_MS = 200;
+// chat() 发出后未收到数字人说话/结束回调的兜底解锁时长。
+const AGENT_TIMEOUT_MS = 8000;
 
 // 浏览器语音识别（SpeechRecognition / webkitSpeechRecognition）的最小类型，
 // 避免依赖可能缺失的 lib.dom 定义。
@@ -63,7 +67,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const [autoMode, setAutoMode] = useState(false);
   const [listening, setListening] = useState(false);
   const [speaking, setSpeaking] = useState(false);
-  const [heardText, setHeardText] = useState("");
+  const [subtitle, setSubtitle] = useState("");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
 
@@ -76,11 +80,14 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const pttRecRef = useRef<SpeechRecognitionLike | null>(null);
   const pttTextRef = useRef("");
-  const pendingRef = useRef("");
+  const finalRef = useRef("");
+  const interimRef = useRef("");
   const autoModeRef = useRef(false);
   const agentSpeakingRef = useRef(false);
-  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingResponseRef = useRef(false);
+  const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const agentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const agentId = room?.agent_id?.trim() || defaultAgentId;
 
@@ -182,29 +189,9 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   useEffect(() => {
     return () => {
       closedRef.current = true;
-      if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
-      if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
-      const rec = recognitionRef.current;
-      recognitionRef.current = null;
-      if (rec) {
-        rec.onresult = null;
-        rec.onerror = null;
-        rec.onend = null;
-        try {
-          rec.abort();
-        } catch {
-          /* ignore */
-        }
-      }
-      const ptt = pttRecRef.current;
-      pttRecRef.current = null;
-      if (ptt) {
-        try {
-          ptt.abort();
-        } catch {
-          /* ignore */
-        }
-      }
+      clearTimers();
+      abortRecognition(recognitionRef);
+      abortRecognition(pttRecRef);
       const manager = agentRef.current;
       agentRef.current = null;
       if (manager) void manager.disconnect();
@@ -212,6 +199,29 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       localStreamRef.current = null;
     };
   }, []);
+
+  function clearTimers() {
+    if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+    if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
+    if (agentTimerRef.current) clearTimeout(agentTimerRef.current);
+    silenceTimerRef.current = null;
+    restartTimerRef.current = null;
+    agentTimerRef.current = null;
+  }
+
+  function abortRecognition(holder: RefObject<SpeechRecognitionLike | null>) {
+    const rec = holder.current;
+    holder.current = null;
+    if (!rec) return;
+    rec.onresult = null;
+    rec.onerror = null;
+    rec.onend = null;
+    try {
+      rec.abort();
+    } catch {
+      /* ignore */
+    }
+  }
 
   // 统一写入房间快照：同时刷新同步时间戳，供倒计时插值使用。
   function applyRoom(next: Room) {
@@ -243,30 +253,34 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     if (localVideoRef.current) localVideoRef.current.srcObject = null;
   }
 
-  // 彻底停止自动收音并清空待发送文本。
-  function stopRecognition() {
-    if (flushTimerRef.current) {
-      clearTimeout(flushTimerRef.current);
-      flushTimerRef.current = null;
+  function resetTranscript() {
+    finalRef.current = "";
+    interimRef.current = "";
+    setSubtitle("");
+  }
+
+  // 停止自动收音并清除静音/重启计时器。
+  function stopListening() {
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
     }
     if (restartTimerRef.current) {
       clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
     }
-    pendingRef.current = "";
-    const rec = recognitionRef.current;
-    recognitionRef.current = null;
-    if (rec) {
-      rec.onresult = null;
-      rec.onerror = null;
-      rec.onend = null;
-      try {
-        rec.abort();
-      } catch {
-        /* ignore */
-      }
-    }
+    abortRecognition(recognitionRef);
     setListening(false);
+  }
+
+  // 看门狗：手机浏览器静默断线后，200ms 内自动重启收音，避免“假死”。
+  function scheduleRestart() {
+    if (closedRef.current || !autoModeRef.current || agentSpeakingRef.current) return;
+    if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
+    restartTimerRef.current = setTimeout(() => {
+      restartTimerRef.current = null;
+      startListening();
+    }, RESTART_DELAY_MS);
   }
 
   // 开启自动收音：数字人不在说话时才启动，否则等它说完再启动。
@@ -285,30 +299,33 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       for (let i = event.resultIndex; i < event.results.length; i += 1) {
         const result = event.results[i];
         const text = result[0]?.transcript ?? "";
-        if (result.isFinal) pendingRef.current += text;
+        if (result.isFinal) finalRef.current += text;
         else interim += text;
       }
-      const preview = (pendingRef.current + interim).trim();
-      if (preview) setHeardText(preview);
-      scheduleFlush();
+      interimRef.current = interim;
+      const current = (finalRef.current + interimRef.current).trim();
+      if (current) {
+        setSubtitle(current);
+        // 每收到新词就重置 1.2 秒静音计时器；停顿到点即强制截断发送。
+        scheduleSilenceSend();
+      }
     };
     rec.onerror = (event) => {
+      recognitionRef.current = null;
       if (event.error === "not-allowed" || event.error === "service-not-allowed") {
         autoModeRef.current = false;
         setAutoMode(false);
         setAgentError("麦克风权限被拒绝，无法使用自动语音对话，可改用下方文字输入。");
+        setListening(false);
+        return;
       }
+      scheduleRestart();
     };
     rec.onend = () => {
       recognitionRef.current = null;
-      setListening(false);
-      // 浏览器在静音后会自动结束会话，稍作延迟后自动重启以持续收音。
-      if (!closedRef.current && autoModeRef.current && !agentSpeakingRef.current) {
-        restartTimerRef.current = setTimeout(() => {
-          restartTimerRef.current = null;
-          startListening();
-        }, 300);
-      }
+      const willRestart = !closedRef.current && autoModeRef.current && !agentSpeakingRef.current;
+      if (willRestart) scheduleRestart();
+      else setListening(false);
     };
     recognitionRef.current = rec;
     try {
@@ -316,57 +333,91 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       setListening(true);
     } catch {
       recognitionRef.current = null;
+      scheduleRestart();
     }
   }
 
-  function scheduleFlush() {
-    if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
-    flushTimerRef.current = setTimeout(() => {
-      flushTimerRef.current = null;
-      void flushSpeech();
+  // 重置静音计时器：停顿超过 SILENCE_MS 即强制发送，不等浏览器 isFinal。
+  function scheduleSilenceSend() {
+    if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+    silenceTimerRef.current = setTimeout(() => {
+      silenceTimerRef.current = null;
+      const text = (finalRef.current + interimRef.current).trim();
+      if (!text || agentSpeakingRef.current || closedRef.current) return;
+      void sendToAgent(text);
     }, SILENCE_MS);
   }
 
-  // 客户停顿后把这一轮识别结果发给数字人。
-  async function flushSpeech() {
-    const text = pendingRef.current.trim();
-    pendingRef.current = "";
-    if (!text || agentSpeakingRef.current || closedRef.current) return;
-    await sendChat(text);
-  }
-
-  async function sendChat(text: string) {
+  async function sendToAgent(text: string) {
     const manager = agentRef.current;
     const clean = text.trim();
     if (!manager || !clean || closedRef.current) return;
-    setHeardText(clean);
+    resetTranscript();
     setSending(true);
-    // 发送前先停止收音，防止把数字人的回复录进麦克风导致自言自语。
-    stopRecognition();
+    lockAgent();
     try {
       await manager.chat(clean);
     } catch (error) {
       setAgentError(error instanceof Error ? error.message : "发送失败，请重试");
-      startListening();
+      unlockAgent();
     } finally {
       setSending(false);
     }
   }
 
-  // 数字人说话时暂停收音，说完立刻恢复，形成连续对话。
-  function setAgentSpeaking(next: boolean) {
-    if (agentSpeakingRef.current === next) return;
-    agentSpeakingRef.current = next;
-    setSpeaking(next);
-    if (next) stopRecognition();
-    else startListening();
+  // 数字人开始说话：加锁暂停收音，并为本轮回复启动 8 秒兜底计时。
+  function lockAgent() {
+    pendingResponseRef.current = true;
+    if (!agentSpeakingRef.current) {
+      agentSpeakingRef.current = true;
+      setSpeaking(true);
+      stopListening();
+    }
+    refreshAgentTimer();
+  }
+
+  function refreshAgentTimer() {
+    if (!pendingResponseRef.current) return;
+    if (agentTimerRef.current) clearTimeout(agentTimerRef.current);
+    agentTimerRef.current = setTimeout(() => {
+      agentTimerRef.current = null;
+      unlockAgent();
+    }, AGENT_TIMEOUT_MS);
+  }
+
+  // 解锁并恢复收音（正常结束回调或 8 秒兜底触发）。
+  function unlockAgent() {
+    if (agentTimerRef.current) {
+      clearTimeout(agentTimerRef.current);
+      agentTimerRef.current = null;
+    }
+    pendingResponseRef.current = false;
+    if (!agentSpeakingRef.current) return;
+    agentSpeakingRef.current = false;
+    setSpeaking(false);
+    startListening();
+  }
+
+  // 由 SDK 回调驱动：数字人说话期间暂停收音，说完立刻恢复。
+  function handleAgentSpeaking(next: boolean) {
+    if (next) {
+      if (!agentSpeakingRef.current) {
+        agentSpeakingRef.current = true;
+        setSpeaking(true);
+        stopListening();
+      }
+      // 只有等待 chat() 回复时才启用兜底，避免被开场白提前解锁。
+      refreshAgentTimer();
+    } else {
+      unlockAgent();
+    }
   }
 
   function setAuto(next: boolean) {
     autoModeRef.current = next;
     setAutoMode(next);
     if (next) startListening();
-    else stopRecognition();
+    else stopListening();
   }
 
   // 备用「按住说话」：部分浏览器不支持原生语音识别时用文字输入兜底。
@@ -374,7 +425,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     if (closedRef.current) return;
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) return;
-    stopRecognition();
+    stopListening();
     const rec = new Ctor();
     rec.lang = SPEECH_LANG;
     rec.continuous = false;
@@ -419,7 +470,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       const text = pttTextRef.current.trim();
       pttTextRef.current = "";
       setDraft("");
-      if (text) void sendChat(text);
+      if (text) void sendToAgent(text);
       else startListening();
     }, 250);
   }
@@ -427,23 +478,17 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   async function stopAgent() {
     const manager = agentRef.current;
     agentRef.current = null;
-    stopRecognition();
-    const ptt = pttRecRef.current;
-    pttRecRef.current = null;
-    if (ptt) {
-      try {
-        ptt.abort();
-      } catch {
-        /* ignore */
-      }
-    }
-    if (manager) await manager.disconnect().catch(() => undefined);
-    if (agentVideoRef.current) agentVideoRef.current.srcObject = null;
+    stopListening();
+    abortRecognition(pttRecRef);
+    clearTimers();
+    pendingResponseRef.current = false;
     agentSpeakingRef.current = false;
     setSpeaking(false);
+    if (manager) await manager.disconnect().catch(() => undefined);
+    if (agentVideoRef.current) agentVideoRef.current.srcObject = null;
     setAgentPhase("idle");
-    setAutoMode(false);
     autoModeRef.current = false;
+    setAutoMode(false);
   }
 
   // 倒计时归零或管理员强制结束时调用：立即断开 D-ID 视频流并提示。
@@ -468,6 +513,8 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     }
     setAgentError("");
     setAgentPhase("connecting");
+    // 先在用户手势内立即播放，解锁音频上下文，再连接，减少首帧与音频缓冲延迟。
+    void agentVideoRef.current?.play().catch(() => undefined);
     try {
       const sdk = await import("@d-id/client-sdk");
       let manager = agentRef.current;
@@ -483,13 +530,17 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
             },
             // 数字人开始/结束说话：用于暂停与恢复麦克风收音。
             onVideoStateChange: (state) => {
-              setAgentSpeaking(state === sdk.StreamingState.Start);
+              handleAgentSpeaking(state === sdk.StreamingState.Start);
             },
             onAgentActivityStateChange: (state) => {
-              if (state === sdk.AgentActivityState.Talking || state === sdk.AgentActivityState.Loading) {
-                setAgentSpeaking(true);
+              if (
+                state === sdk.AgentActivityState.Talking ||
+                state === sdk.AgentActivityState.Loading ||
+                state === sdk.AgentActivityState.ToolActive
+              ) {
+                handleAgentSpeaking(true);
               } else if (state === sdk.AgentActivityState.Idle) {
-                setAgentSpeaking(false);
+                handleAgentSpeaking(false);
               }
             },
             onError: (error) => setAgentError(error.message),
@@ -527,7 +578,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const connected = agentPhase === "connected";
 
   const hint = !connected
-    ? "点击下方“开始对话”，即可与数字人视频对话"
+    ? "点击下方“开始通话”，即可与数字人视频对话"
     : speaking
       ? "数字人正在说话…"
       : listening
@@ -565,12 +616,21 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
         ) : null}
       </header>
 
-      <AgentStage
-        agentVideoRef={agentVideoRef}
-        localVideoRef={localVideoRef}
-        connected={connected}
-        connecting={agentPhase === "connecting"}
-      />
+      <div className="relative flex flex-1 flex-col">
+        <AgentStage
+          agentVideoRef={agentVideoRef}
+          localVideoRef={localVideoRef}
+          connected={connected}
+          connecting={agentPhase === "connecting"}
+        />
+        {subtitle ? (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 flex justify-center px-4 pb-4 sm:pr-40">
+            <p className="max-w-full truncate rounded-2xl bg-black/55 px-4 py-2 text-center text-sm text-white backdrop-blur">
+              {subtitle}
+            </p>
+          </div>
+        ) : null}
+      </div>
 
       <div className="flex flex-wrap gap-3">
         <button
@@ -579,7 +639,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
           disabled={agentPhase !== "idle" || closedRef.current}
           className="h-12 flex-1 rounded-full bg-indigo-500 px-5 font-medium text-white transition hover:bg-indigo-400 disabled:opacity-60"
         >
-          {agentPhase === "connecting" ? "连接中…" : connected ? "通话中" : "开始对话"}
+          {agentPhase === "connecting" ? "连接中…" : connected ? "通话中" : "开始通话"}
         </button>
         <button
           type="button"
@@ -594,7 +654,6 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       </div>
 
       <p className="text-center text-xs text-slate-500">{hint}</p>
-      {heardText ? <p className="text-center text-xs text-indigo-300">识别到：{heardText}</p> : null}
 
       {connected ? (
         <div className="flex flex-col gap-2 rounded-3xl border border-white/10 bg-white/5 p-4">
@@ -606,7 +665,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
                 if (event.key === "Enter" && draft.trim()) {
                   const text = draft.trim();
                   setDraft("");
-                  void sendChat(text);
+                  void sendToAgent(text);
                 }
               }}
               placeholder="也可以直接输入文字与数字人对话"
@@ -618,7 +677,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
                 onClick={() => {
                   const text = draft.trim();
                   setDraft("");
-                  void sendChat(text);
+                  void sendToAgent(text);
                 }}
                 disabled={sending}
                 className="h-11 shrink-0 rounded-full bg-indigo-500 px-5 font-medium text-white transition hover:bg-indigo-400 disabled:opacity-60"
@@ -651,7 +710,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
           </div>
           <p className="text-xs text-slate-500">
             {sttSupported
-              ? "自动对话开启后无需操作：数字人说完自动收音，您说完停顿即自动回复。也可直接输入文字发送。"
+              ? "自动对话开启后无需操作：说话内容实时显示在字幕条，停顿 1.2 秒即自动发送；也可直接输入文字。"
               : "当前浏览器不支持语音识别，请直接输入文字与数字人对话。"}
           </p>
         </div>
@@ -686,7 +745,7 @@ function Countdown({
   );
 }
 
-// 视频舞台独立并 memo 化：props 稳定时不会因倒计时/房间状态刷新而被重绘，避免打断视频帧。
+// 视频舞台独立并 memo 化：props 稳定时不会因倒计时/字幕刷新而被重绘，避免打断视频帧。
 const AgentStage = memo(function AgentStage({
   agentVideoRef,
   localVideoRef,
@@ -711,7 +770,7 @@ const AgentStage = memo(function AgentStage({
       {!connected ? (
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 px-6 text-center text-slate-300">
           <span className="h-3 w-3 animate-pulse rounded-full bg-indigo-400" />
-          {connecting ? "正在连接数字人…" : "点击下方“开始对话”与数字人视频对话"}
+          {connecting ? "正在连接数字人…" : "点击下方“开始通话”与数字人视频对话"}
         </div>
       ) : null}
       <div className="absolute bottom-4 right-4 h-32 w-24 overflow-hidden rounded-2xl border border-white/20 bg-slate-900 sm:h-40 sm:w-28">
