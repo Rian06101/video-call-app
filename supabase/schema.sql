@@ -8,12 +8,16 @@ create table if not exists public.rooms (
   id uuid primary key default gen_random_uuid(),
   room_code text not null unique,
   client_name text not null default '',
+  agent_id text,
   total_seconds integer not null check (total_seconds >= 0),
   remaining_seconds integer not null check (remaining_seconds >= 0),
   status text not null default 'pending' check (status in ('pending', 'active', 'paused', 'ended')),
   created_at timestamptz not null default now(),
   last_tick_at timestamptz
 );
+
+-- 已存在旧表时补齐 agent_id 列（D-ID 数字人 Agent ID，留空则读环境变量默认值）。
+alter table public.rooms add column if not exists agent_id text;
 
 create index if not exists rooms_created_at_idx on public.rooms (created_at desc);
 
@@ -31,10 +35,14 @@ create policy "rooms_select_public"
   to anon, authenticated
   using (true);
 
+-- 旧的三参数版本已被四参数版本取代，先删除避免重载歧义。
+drop function if exists public.create_room(text, text, integer);
+
 create or replace function public.create_room(
   p_room_code text,
   p_client_name text,
-  p_total_seconds integer
+  p_total_seconds integer,
+  p_agent_id text default null
 )
 returns public.rooms
 language plpgsql
@@ -51,8 +59,15 @@ begin
     raise exception 'invalid duration';
   end if;
 
-  insert into public.rooms (room_code, client_name, total_seconds, remaining_seconds, status)
-  values (p_room_code, coalesce(nullif(btrim(p_client_name), ''), '未命名客户'), p_total_seconds, p_total_seconds, 'pending')
+  insert into public.rooms (room_code, client_name, total_seconds, remaining_seconds, status, agent_id)
+  values (
+    p_room_code,
+    coalesce(nullif(btrim(p_client_name), ''), '未命名客户'),
+    p_total_seconds,
+    p_total_seconds,
+    'pending',
+    nullif(btrim(coalesce(p_agent_id, '')), '')
+  )
   returning * into r;
 
   return r;
@@ -217,14 +232,14 @@ begin
 end;
 $$;
 
-revoke all on function public.create_room(text, text, integer) from public;
+revoke all on function public.create_room(text, text, integer, text) from public;
 revoke all on function public.activate_room(text) from public;
 revoke all on function public.tick_room(text) from public;
 revoke all on function public.admin_toggle_pause(text) from public;
 revoke all on function public.admin_add_minute(text) from public;
 revoke all on function public.admin_end_room(text) from public;
 
-grant execute on function public.create_room(text, text, integer) to anon, authenticated;
+grant execute on function public.create_room(text, text, integer, text) to anon, authenticated;
 grant execute on function public.activate_room(text) to anon, authenticated;
 grant execute on function public.tick_room(text) to anon, authenticated;
 grant execute on function public.admin_toggle_pause(text) to anon, authenticated;

@@ -16,7 +16,7 @@ export async function POST(request: Request) {
   const denied = await requireAdmin();
   if (denied) return denied;
 
-  let body: { clientName?: unknown; minutes?: unknown };
+  let body: { clientName?: unknown; minutes?: unknown; agentId?: unknown };
   try {
     body = await request.json();
   } catch {
@@ -24,6 +24,7 @@ export async function POST(request: Request) {
   }
 
   const clientName = typeof body.clientName === "string" ? body.clientName.trim() : "";
+  const agentId = typeof body.agentId === "string" ? body.agentId.trim() : "";
   const minutes = typeof body.minutes === "number" ? body.minutes : Number(body.minutes);
   if (!clientName) {
     return NextResponse.json({ error: "请填写客户备注" }, { status: 400 });
@@ -39,6 +40,7 @@ export async function POST(request: Request) {
         p_room_code: makeRoomCode(),
         p_client_name: clientName,
         p_total_seconds: minutes * 60,
+        p_agent_id: agentId,
       });
       return NextResponse.json({ room });
     } catch (error) {

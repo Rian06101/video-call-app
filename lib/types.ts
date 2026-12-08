@@ -6,6 +6,7 @@ export type Room = {
   id: string;
   room_code: string;
   client_name: string;
+  agent_id: string | null;
   total_seconds: number;
   remaining_seconds: number;
   status: RoomStatus;

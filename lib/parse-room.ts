@@ -21,6 +21,7 @@ export function parseRoom(data: unknown): Room | null {
     id: candidate.id,
     room_code: candidate.room_code,
     client_name: candidate.client_name,
+    agent_id: typeof candidate.agent_id === "string" ? candidate.agent_id : null,
     total_seconds: candidate.total_seconds,
     remaining_seconds: candidate.remaining_seconds,
     status: candidate.status,

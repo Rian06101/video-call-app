@@ -101,6 +101,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
   const [loadError, setLoadError] = useState("");
   const [clientName, setClientName] = useState("");
   const [minutes, setMinutes] = useState("30");
+  const [agentId, setAgentId] = useState("");
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState("");
   const [createdUrl, setCreatedUrl] = useState("");
@@ -171,7 +172,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
       const response = await fetch("/api/admin/rooms", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clientName, minutes: Number(minutes) }),
+        body: JSON.stringify({ clientName, minutes: Number(minutes), agentId }),
       });
       const body = (await response.json()) as { room?: Room; error?: string };
       if (!response.ok || !body.room) {
@@ -182,6 +183,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
       setRooms((current) => [room, ...current.filter((item) => item.id !== room.id)]);
       setCreatedUrl(`${window.location.origin}/room/${room.room_code}`);
       setClientName("");
+      setAgentId("");
     } catch {
       setFormError("网络异常，请重试");
     } finally {
@@ -233,7 +235,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
 
       <form onSubmit={createRoom} className="rounded-3xl border border-white/10 bg-white/5 p-5">
         <h2 className="text-lg font-medium">创建房间</h2>
-        <div className="mt-4 grid gap-4 md:grid-cols-[1fr_180px_auto]">
+        <div className="mt-4 grid gap-4 md:grid-cols-[1fr_160px_1fr_auto]">
           <label className="block text-sm text-slate-300">
             客户备注
             <input
@@ -255,6 +257,15 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
               onChange={(event) => setMinutes(event.target.value)}
               className="mt-2 h-11 w-full rounded-xl border border-white/10 bg-slate-900 px-3 outline-none focus:border-indigo-400"
               required
+            />
+          </label>
+          <label className="block text-sm text-slate-300">
+            D-ID Agent ID（可选）
+            <input
+              value={agentId}
+              onChange={(event) => setAgentId(event.target.value)}
+              className="mt-2 h-11 w-full rounded-xl border border-white/10 bg-slate-900 px-3 outline-none focus:border-indigo-400"
+              placeholder="留空则用 NEXT_PUBLIC_DID_DEFAULT_AGENT_ID"
             />
           </label>
           <button
