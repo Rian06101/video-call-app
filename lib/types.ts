@@ -1,0 +1,23 @@
+export const ROOM_STATUSES = ["pending", "active", "paused", "ended"] as const;
+
+export type RoomStatus = (typeof ROOM_STATUSES)[number];
+
+export type Room = {
+  id: string;
+  room_code: string;
+  client_name: string;
+  total_seconds: number;
+  remaining_seconds: number;
+  status: RoomStatus;
+  created_at: string;
+  last_tick_at: string | null;
+};
+
+export const STATUS_LABEL: Record<RoomStatus, string> = {
+  pending: "未开始",
+  active: "通话中",
+  paused: "已暂停",
+  ended: "已结束",
+};
+
+export const INVALID_LINK_MESSAGE = "通话链接已失效或时间已用尽";
