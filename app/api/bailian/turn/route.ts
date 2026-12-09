@@ -6,16 +6,14 @@ import {
   TTS_STYLE_SOOTHING,
   type ChatTurn,
 } from "@/lib/bailian";
-import { isRoomClosed } from "@/lib/format";
-import { parseRoom } from "@/lib/parse-room";
 import { DEFAULT_SYSTEM_PROMPT, HISTORY_ROUNDS } from "@/lib/persona";
-import { getSupabaseServer } from "@/lib/supabase/server";
-import { INVALID_LINK_MESSAGE } from "@/lib/types";
 
 // 句子切分：遇到这些标点（含中文逗号、顿号）即视为一个短句结束。
 const SENTENCE_END = /[。！？!?；;，,、\n]/;
-// 长时间没有出现标点时强制切分，保证首句不会无限等待。
-const MAX_SENTENCE_CHARS = 30;
+// 首句阈值压到 8 字：即使模型开头一连串没有标点，也立刻切出第一句去合成，抢首字延迟。
+const FIRST_CHUNK_CHARS = 8;
+// 后续句子无标点时的强制切分阈值（略大，避免语音过于细碎影响连贯）。
+const MAX_SENTENCE_CHARS = 16;
 // 情绪安抚标记：模型判断用户情绪低落时会把回复以此标记开头，此标记不会被合成朗读。
 const CALM_MARKER = "[[CALM]]";
 // 无意义语气字（单独出现时视为杂音，不触发回复）。
@@ -37,6 +35,19 @@ function stripCalmMarker(value: string): string {
   return value.replace(/^\s*\[\[CALM\]\]\s*/, "").trim();
 }
 
+// 房间配置（人设 / 专属记忆 / 音色）：由前端进入房间时一次性读取并缓存，
+// 每轮对话随请求直接传来，服务端不再逐句查库，省掉一次数据库往返延迟。
+type RoomConfig = { systemPrompt: string; memories: string; voiceId: string };
+
+function parseRoomConfig(value: unknown): RoomConfig {
+  const source = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  return {
+    systemPrompt: typeof source.systemPrompt === "string" ? source.systemPrompt : "",
+    memories: typeof source.memories === "string" ? source.memories : "",
+    voiceId: typeof source.voiceId === "string" ? source.voiceId : "",
+  };
+}
+
 // 只保留最近 12 轮（24 条）合法的对话消息，兼顾记忆与延迟。
 function sanitizeHistory(value: unknown): ChatTurn[] {
   if (!Array.isArray(value)) return [];
@@ -53,10 +64,10 @@ function sanitizeHistory(value: unknown): ChatTurn[] {
 }
 
 // 听->想->说 的流式一体化端点：大模型开启 stream:true 逐字返回，这里按标点实时切句，
-// 第一句一生成就立刻并发请求 TTS 合成，并按句序以 NDJSON 逐行下发给前端边收边播。
-// 百炼 API Key 只在此服务端使用，绝不返回给前端。
+// 第一句一生成（首个标点或满 8 字）就立刻并发请求 TTS 合成，并按句序以 NDJSON 逐行下发，
+// 前端边收边播、无缝衔接；百炼 API Key 只在此服务端使用，绝不返回给前端。
 export async function POST(request: Request) {
-  let body: { roomCode?: unknown; text?: unknown; history?: unknown };
+  let body: { roomCode?: unknown; text?: unknown; history?: unknown; config?: unknown };
   try {
     body = await request.json();
   } catch {
@@ -74,35 +85,14 @@ export async function POST(request: Request) {
   }
   const history = sanitizeHistory(body.history);
 
-  let systemPrompt: string;
-  let voiceId: string;
-  try {
-    const supabase = getSupabaseServer();
-    const { data, error } = await supabase
-      .from("rooms")
-      .select("*")
-      .eq("room_code", body.roomCode)
-      .maybeSingle();
-
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 });
-    }
-
-    const room = parseRoom(data);
-    if (!room || isRoomClosed(room.status, room.remaining_seconds)) {
-      return NextResponse.json({ error: INVALID_LINK_MESSAGE }, { status: 403 });
-    }
-    // 把该客户的专属记忆与特殊经历注入上下文，让模型像老家人一样自然提起往事。
-    const memory = room.memories?.trim() ?? "";
-    const memoryBlock = memory
-      ? `\n\n【这位亲人的专属记忆与特殊经历】\n${memory}\n请像老家人一样，自然地、不经意地在聊天里多提到这些共同往事、乳名和口头禅，切忌生硬罗列。`
-      : "";
-    systemPrompt = (room.system_prompt?.trim() || DEFAULT_SYSTEM_PROMPT) + memoryBlock;
-    voiceId = room.voice_id ?? "";
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "生成回复失败";
-    return NextResponse.json({ error: message }, { status: 502 });
-  }
+  // 配置直接取自前端缓存，不再查库；缺失时回落到内置亲人人设与默认音色。
+  const config = parseRoomConfig(body.config);
+  const memory = config.memories.trim();
+  const memoryBlock = memory
+    ? `\n\n【这位亲人的专属记忆与特殊经历】\n${memory}\n请像老家人一样，自然地、不经意地在聊天里多提到这些共同往事、乳名和口头禅，切忌生硬罗列。`
+    : "";
+  const systemPrompt = (config.systemPrompt.trim() || DEFAULT_SYSTEM_PROMPT) + memoryBlock;
+  const voiceId = config.voiceId.trim();
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
@@ -136,7 +126,7 @@ export async function POST(request: Request) {
         const currentIndex = index;
         index += 1;
         const style = soothing ? TTS_STYLE_SOOTHING : TTS_STYLE_DEFAULT;
-        // 立刻发起 TTS（并发进行），再按句序等待结果并下发。
+        // 立刻发起 TTS（并发进行），再按句序等待结果并下发，第一句合成完立即推回前端开播。
         const tts = synthesizeSpeech(sentence, voiceId, style).catch(() => null);
         chain = chain.then(async () => {
           if (closed) return;
@@ -176,10 +166,11 @@ export async function POST(request: Request) {
           enqueueSentence(sentenceBuffer.slice(0, match + 1));
           sentenceBuffer = sentenceBuffer.slice(match + 1);
         }
-        // 长时间无标点：强制按长度切分，避免首句迟迟不发。
-        while (sentenceBuffer.length >= MAX_SENTENCE_CHARS) {
-          enqueueSentence(sentenceBuffer.slice(0, MAX_SENTENCE_CHARS));
-          sentenceBuffer = sentenceBuffer.slice(MAX_SENTENCE_CHARS);
+        // 无标点时按长度强制切分：首句满 8 字就切出，后续用较大阈值，避免首句迟迟不发。
+        const limit = index === 0 ? FIRST_CHUNK_CHARS : MAX_SENTENCE_CHARS;
+        while (sentenceBuffer.length >= limit) {
+          enqueueSentence(sentenceBuffer.slice(0, limit));
+          sentenceBuffer = sentenceBuffer.slice(limit);
         }
       };
 

@@ -6,9 +6,24 @@ import { HISTORY_ROUNDS } from "@/lib/persona";
 
 const FALLBACK_BASE_URL =
   "https://ws-m3ke84gn5ht4ujig.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
-const CHAT_MODEL = "qwen-plus";
+// 对话模型：优先用响应最快的 qwen-plus-latest（该业务空间实测可用），
+// 若空间未开通则自动回落到 qwen-plus，保证始终可用。
+const CHAT_MODEL_PRIMARY = (process.env.BAILIAN_CHAT_MODEL ?? "").trim() || "qwen-plus-latest";
+const CHAT_MODEL_FALLBACK = "qwen-plus";
+// 限制回复长度，显著缩短大模型生成耗时（配合 1~2 句短句人设已足够）。
+const CHAT_MAX_TOKENS = 80;
 const TTS_MODEL = "qwen-audio-3.1-tts-flash";
 const ASR_MODEL = "qwen3-asr-flash";
+
+// 运行期记住真正可用的对话模型，避免每轮都去试错重试（重试会额外增加一次往返延迟）。
+let resolvedChatModel = "";
+
+function chatModelCandidates(): string[] {
+  if (resolvedChatModel) return [resolvedChatModel];
+  return CHAT_MODEL_PRIMARY === CHAT_MODEL_FALLBACK
+    ? [CHAT_MODEL_PRIMARY]
+    : [CHAT_MODEL_PRIMARY, CHAT_MODEL_FALLBACK];
+}
 
 export type ChatTurn = { role: "user" | "assistant"; content: string };
 
@@ -38,7 +53,7 @@ export function getDefaultVoiceId() {
   return readEnv().defaultVoiceId;
 }
 
-// 想（流式）：携人设 + 最近 N 轮历史，开启 stream:true 调 qwen-plus，
+// 想（流式）：携人设 + 最近 N 轮历史，开启 stream:true 调最快的 qwen-plus-latest（关闭深度思考），
 // 每收到一小段增量就通过 onDelta 回调上抛，让上层能按标点实时切句、并发合成语音，
 // 把首字语音延迟压到最低。返回拼接后的完整回复。
 export async function generateReplyStream(
@@ -56,24 +71,36 @@ export async function generateReplyStream(
     { role: "user" as const, content: userText },
   ];
 
-  const response = await fetch(`${baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: CHAT_MODEL,
-      messages,
-      temperature: 0.8,
-      max_tokens: 64,
-      stream: true,
-    }),
-  });
+  // 依次尝试候选模型（首个即最快的 qwen-plus-latest），命中即记住，后续轮次直连不再试错。
+  let response: Response | null = null;
+  let detail = "";
+  for (const model of chatModelCandidates()) {
+    const attempt = await fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        temperature: 0.8,
+        max_tokens: CHAT_MAX_TOKENS,
+        // 关闭深度思考，追求极速首字响应。
+        enable_thinking: false,
+        stream: true,
+      }),
+    });
+    if (attempt.ok && attempt.body) {
+      response = attempt;
+      resolvedChatModel = model;
+      break;
+    }
+    detail = await attempt.text().catch(() => "");
+  }
 
-  if (!response.ok || !response.body) {
-    const detail = await response.text().catch(() => "");
-    throw new Error(`百炼对话失败(${response.status}) ${detail.slice(0, 200)}`);
+  if (!response || !response.body) {
+    throw new Error(`百炼对话失败 ${detail.slice(0, 200)}`);
   }
 
   const reader = response.body.getReader();

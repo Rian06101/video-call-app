@@ -31,8 +31,8 @@ const VAD_INTERVAL_MS = 90;
 const VAD_THRESHOLD = 0.02;
 // 连续这么多帧超过阈值才判定“开始说话”，避免环境噪声误触发。
 const VAD_START_FRAMES = 3;
-// 静音停顿超过该时长即自动截断发送。
-const SILENCE_MS = 800;
+// 静音停顿超过该时长即自动截断发送（0.65 秒，说话一停立刻发送，压低等待）。
+const SILENCE_MS = 650;
 // 单句最长录音时长，防止误触发导致超长录音。
 const MAX_UTTERANCE_MS = 15000;
 
@@ -108,6 +108,8 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const playResolveRef = useRef<(() => void) | null>(null);
   const localStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const historyRef = useRef<ChatTurn[]>([]);
+  // 房间配置缓存（人设 / 专属记忆 / 音色）：进入房间时读一次，之后随每轮请求上传，避免逐句查库。
+  const roomConfigRef = useRef<{ systemPrompt: string; memories: string; voiceId: string } | null>(null);
 
   // 麦克风 + VAD
   const micOnRef = useRef(false);
@@ -255,6 +257,12 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   function applyRoom(next: Room) {
     setRoom(next);
     setSyncedAt(Date.now());
+    // 房间配置只在进入房间时读一次并缓存，后续每轮对话直接复用，免去逐句查库延迟。
+    roomConfigRef.current = {
+      systemPrompt: next.system_prompt ?? "",
+      memories: next.memories ?? "",
+      voiceId: next.voice_id ?? "",
+    };
   }
 
   // 根据“麦克风 / 请求 / 播放”三个 ref 推导出展示状态。
@@ -572,7 +580,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       const response = await fetch("/api/bailian/turn", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ roomCode, text: clean, history }),
+        body: JSON.stringify({ roomCode, text: clean, history, config: roomConfigRef.current ?? undefined }),
         signal: controller.signal,
       });
       if (!response.ok) {
