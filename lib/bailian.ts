@@ -23,11 +23,14 @@ export function getDefaultVoiceId() {
   return readEnv().defaultVoiceId;
 }
 
-// 想：携人设 + 最近 N 轮历史，调 qwen-plus 生成一句 10~25 字的家常回复。
-export async function generateReply(
+// 想（流式）：携人设 + 最近 N 轮历史，开启 stream:true 调 qwen-plus，
+// 每收到一小段增量就通过 onDelta 回调上抛，让上层能按标点实时切句、并发合成语音，
+// 把首字语音延迟压到最低。返回拼接后的完整回复。
+export async function generateReplyStream(
   systemPrompt: string,
   history: ChatTurn[],
   userText: string,
+  onDelta: (delta: string) => void,
 ): Promise<string> {
   const { apiKey, baseUrl } = readEnv();
   if (!apiKey) throw new Error("服务器未配置 BAILIAN_API_KEY");
@@ -49,26 +52,55 @@ export async function generateReply(
       messages,
       temperature: 0.8,
       max_tokens: 64,
+      stream: true,
     }),
   });
 
-  if (!response.ok) {
+  if (!response.ok || !response.body) {
     const detail = await response.text().catch(() => "");
     throw new Error(`百炼对话失败(${response.status}) ${detail.slice(0, 200)}`);
   }
 
-  const data = (await response.json()) as {
-    choices?: Array<{ message?: { content?: unknown } }>;
-  };
-  const reply = data.choices?.[0]?.message?.content;
-  if (typeof reply !== "string" || !reply.trim()) {
-    throw new Error("百炼未返回有效回复");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let full = "";
+
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let newlineIndex = buffer.indexOf("\n");
+    while (newlineIndex >= 0) {
+      const line = buffer.slice(0, newlineIndex).trim();
+      buffer = buffer.slice(newlineIndex + 1);
+      newlineIndex = buffer.indexOf("\n");
+      // OpenAI 兼容的 SSE：有效数据行以 "data:" 开头，结束标记为 [DONE]。
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === "[DONE]") continue;
+      let parsed: { choices?: Array<{ delta?: { content?: unknown } }> };
+      try {
+        parsed = JSON.parse(payload) as typeof parsed;
+      } catch {
+        continue;
+      }
+      const delta = parsed.choices?.[0]?.delta?.content;
+      if (typeof delta === "string" && delta) {
+        full += delta;
+        onDelta(delta);
+      }
+    }
   }
-  return reply.trim();
+
+  const reply = full.trim();
+  if (!reply) throw new Error("百炼未返回有效回复");
+  return reply;
 }
 
 // 听：把前端录制的音频（data URL）交给 qwen3-asr-flash 识别成文字。
-// 微信内置浏览器不支持 Web Speech API，这里走后端识别作为「按住说话」兜底。
+// 前端用 Web Audio API 做 VAD 自动断句录音，这里负责服务端识别（兼容 Safari / 微信）。
 export async function transcribeAudio(audioDataUrl: string): Promise<string> {
   const { apiKey, baseUrl } = readEnv();
   if (!apiKey) throw new Error("服务器未配置 BAILIAN_API_KEY");
