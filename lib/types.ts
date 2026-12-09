@@ -6,7 +6,9 @@ export type Room = {
   id: string;
   room_code: string;
   client_name: string;
-  agent_id: string | null;
+  voice_id: string | null;
+  system_prompt: string | null;
+  avatar_url: string | null;
   total_seconds: number;
   remaining_seconds: number;
   status: RoomStatus;

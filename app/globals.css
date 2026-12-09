@@ -3,3 +3,27 @@
 body {
   font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
+
+/* 亲人说话时的呼吸光圈，缓慢放大淡出，营造“正在说话”的柔和提示。 */
+@keyframes breathe {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.6;
+  }
+  50% {
+    transform: scale(1.16);
+    opacity: 0.12;
+  }
+}
+
+/* 等待客户说话时的声波柱，上下律动。 */
+@keyframes soundwave {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}

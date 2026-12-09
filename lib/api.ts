@@ -15,7 +15,7 @@ export async function requireAdmin() {
   return null;
 }
 
-export async function callRoomRpc(fn: string, args: Record<string, string | number>) {
+export async function callRoomRpc(fn: string, args: Record<string, string | number | null>) {
   const supabase = getSupabaseServer();
   const { data, error } = await supabase.rpc(fn, args);
   if (error) {

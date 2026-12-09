@@ -16,7 +16,13 @@ export async function POST(request: Request) {
   const denied = await requireAdmin();
   if (denied) return denied;
 
-  let body: { clientName?: unknown; minutes?: unknown; agentId?: unknown };
+  let body: {
+    clientName?: unknown;
+    minutes?: unknown;
+    voiceId?: unknown;
+    systemPrompt?: unknown;
+    avatarUrl?: unknown;
+  };
   try {
     body = await request.json();
   } catch {
@@ -24,7 +30,9 @@ export async function POST(request: Request) {
   }
 
   const clientName = typeof body.clientName === "string" ? body.clientName.trim() : "";
-  const agentId = typeof body.agentId === "string" ? body.agentId.trim() : "";
+  const voiceId = typeof body.voiceId === "string" ? body.voiceId.trim() : "";
+  const systemPrompt = typeof body.systemPrompt === "string" ? body.systemPrompt.trim() : "";
+  const avatarUrl = typeof body.avatarUrl === "string" ? body.avatarUrl.trim() : "";
   const minutes = typeof body.minutes === "number" ? body.minutes : Number(body.minutes);
   if (!clientName) {
     return NextResponse.json({ error: "请填写客户备注" }, { status: 400 });
@@ -40,7 +48,9 @@ export async function POST(request: Request) {
         p_room_code: makeRoomCode(),
         p_client_name: clientName,
         p_total_seconds: minutes * 60,
-        p_agent_id: agentId,
+        p_voice_id: voiceId,
+        p_system_prompt: systemPrompt,
+        p_avatar_url: avatarUrl,
       });
       return NextResponse.json({ room });
     } catch (error) {

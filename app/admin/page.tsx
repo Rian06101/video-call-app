@@ -101,7 +101,9 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
   const [loadError, setLoadError] = useState("");
   const [clientName, setClientName] = useState("");
   const [minutes, setMinutes] = useState("30");
-  const [agentId, setAgentId] = useState("");
+  const [voiceId, setVoiceId] = useState("");
+  const [systemPrompt, setSystemPrompt] = useState("");
+  const [avatarUrl, setAvatarUrl] = useState("");
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState("");
   const [createdUrl, setCreatedUrl] = useState("");
@@ -118,6 +120,22 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 250);
     return () => clearInterval(timer);
+  }, []);
+
+  // 预填音色 ID 与人设提示词的默认值（音色来自服务端环境变量）。
+  useEffect(() => {
+    let cancelled = false;
+    void fetch("/api/admin/config")
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data: { defaultVoiceId?: string; defaultSystemPrompt?: string } | null) => {
+        if (cancelled || !data) return;
+        if (data.defaultVoiceId) setVoiceId((current) => current || data.defaultVoiceId || "");
+        if (data.defaultSystemPrompt) setSystemPrompt((current) => current || data.defaultSystemPrompt || "");
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -172,7 +190,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
       const response = await fetch("/api/admin/rooms", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clientName, minutes: Number(minutes), agentId }),
+        body: JSON.stringify({ clientName, minutes: Number(minutes), voiceId, systemPrompt, avatarUrl }),
       });
       const body = (await response.json()) as { room?: Room; error?: string };
       if (!response.ok || !body.room) {
@@ -183,7 +201,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
       setRooms((current) => [room, ...current.filter((item) => item.id !== room.id)]);
       setCreatedUrl(`${window.location.origin}/room/${room.room_code}`);
       setClientName("");
-      setAgentId("");
+      setAvatarUrl("");
     } catch {
       setFormError("网络异常，请重试");
     } finally {
@@ -235,7 +253,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
 
       <form onSubmit={createRoom} className="rounded-3xl border border-white/10 bg-white/5 p-5">
         <h2 className="text-lg font-medium">创建房间</h2>
-        <div className="mt-4 grid gap-4 md:grid-cols-[1fr_160px_1fr_auto]">
+        <div className="mt-4 grid gap-4 md:grid-cols-[1fr_160px_auto]">
           <label className="block text-sm text-slate-300">
             客户备注
             <input
@@ -259,15 +277,6 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
               required
             />
           </label>
-          <label className="block text-sm text-slate-300">
-            D-ID Agent ID（可选）
-            <input
-              value={agentId}
-              onChange={(event) => setAgentId(event.target.value)}
-              className="mt-2 h-11 w-full rounded-xl border border-white/10 bg-slate-900 px-3 outline-none focus:border-indigo-400"
-              placeholder="留空则用 NEXT_PUBLIC_DID_DEFAULT_AGENT_ID"
-            />
-          </label>
           <button
             type="submit"
             disabled={creating}
@@ -276,6 +285,36 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
             {creating ? "生成中…" : "生成链接"}
           </button>
         </div>
+        <div className="mt-4 grid gap-4 md:grid-cols-2">
+          <label className="block text-sm text-slate-300">
+            专属音色 ID（可选）
+            <input
+              value={voiceId}
+              onChange={(event) => setVoiceId(event.target.value)}
+              className="mt-2 h-11 w-full rounded-xl border border-white/10 bg-slate-900 px-3 outline-none focus:border-indigo-400"
+              placeholder="留空则用 DEFAULT_VOICE_ID"
+            />
+          </label>
+          <label className="block text-sm text-slate-300">
+            亲人头像 URL（可选）
+            <input
+              value={avatarUrl}
+              onChange={(event) => setAvatarUrl(event.target.value)}
+              className="mt-2 h-11 w-full rounded-xl border border-white/10 bg-slate-900 px-3 outline-none focus:border-indigo-400"
+              placeholder="https://…（留空则显示默认头像）"
+            />
+          </label>
+        </div>
+        <label className="mt-4 block text-sm text-slate-300">
+          亲人身份与人设提示词（可选）
+          <textarea
+            value={systemPrompt}
+            onChange={(event) => setSystemPrompt(event.target.value)}
+            rows={3}
+            className="mt-2 w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2 leading-6 outline-none focus:border-indigo-400"
+            placeholder="留空则用默认人设提示词"
+          />
+        </label>
         {formError ? <p className="mt-3 text-sm text-rose-300">{formError}</p> : null}
         {createdUrl ? (
           <div className="mt-4 flex flex-col gap-3 rounded-2xl bg-slate-900 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
