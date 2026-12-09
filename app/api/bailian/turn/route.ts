@@ -35,14 +35,14 @@ function stripCalmMarker(value: string): string {
   return value.replace(/^\s*\[\[CALM\]\]\s*/, "").trim();
 }
 
-// 房间配置（客户填写的身份称呼 / 专属回忆 / 音色）：由前端进入房间时一次性读取并缓存，
-// 每轮对话随请求直接传来，服务端不再逐句查库，省掉一次数据库往返延迟。
-type RoomConfig = { relationship: string; memories: string; voiceId: string };
+// 房间配置（客户在房间页填写的称呼/关系 + 专属回忆 + 音色）：客户提交后随每轮请求直接传来，
+// 服务端不再逐句查库，省掉一次数据库往返延迟。
+type RoomConfig = { systemPrompt: string; memories: string; voiceId: string };
 
 function parseRoomConfig(value: unknown): RoomConfig {
   const source = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
   return {
-    relationship: typeof source.relationship === "string" ? source.relationship : "",
+    systemPrompt: typeof source.systemPrompt === "string" ? source.systemPrompt : "",
     memories: typeof source.memories === "string" ? source.memories : "",
     voiceId: typeof source.voiceId === "string" ? source.voiceId : "",
   };
@@ -85,9 +85,10 @@ export async function POST(request: Request) {
   }
   const history = sanitizeHistory(body.history);
 
-  // 配置直接取自前端缓存（客户自己填写的身份称呼与专属经历），不再查库。
+  // 配置直接取自前端缓存（客户自己填写的称呼/关系与专属回忆），不再查库。
   const config = parseRoomConfig(body.config);
-  const systemPrompt = buildSystemPrompt(config.relationship, config.memories);
+  // 客户提交的完整 System Prompt 优先；缺失时用专属回忆兜底拼装，兼容未走新表单的旧链接。
+  const systemPrompt = config.systemPrompt.trim() || buildSystemPrompt("", config.memories);
   const voiceId = config.voiceId.trim();
 
   const encoder = new TextEncoder();

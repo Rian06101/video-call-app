@@ -2,12 +2,12 @@
 
 import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { displayedSeconds, formatDuration, isRoomClosed } from "@/lib/format";
-import { HISTORY_ROUNDS } from "@/lib/persona";
+import { buildSystemPrompt, HISTORY_ROUNDS } from "@/lib/persona";
 import { parseRoom } from "@/lib/parse-room";
 import { getSupabaseBrowser, hasPublicSupabaseEnv } from "@/lib/supabase/browser";
 import { INVALID_LINK_MESSAGE, type Room, type RoomStatus } from "@/lib/types";
 
-type Phase = "loading" | "live" | "blocked";
+type Phase = "loading" | "profile" | "live" | "blocked";
 // 通话中的语音状态：idle=待机（麦克风关闭），listening=听客户说，thinking=思考中，speaking=亲人说话。
 type CallState = "idle" | "listening" | "thinking" | "speaking";
 type ChatTurn = { role: "user" | "assistant"; content: string };
@@ -77,6 +77,34 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
+// 客户资料（称呼/关系 + 专属回忆）：按 room_code 隔离存在本机，每个新房间都要求重新填写一次。
+type SavedProfile = { relationship: string; memories: string };
+const PROFILE_KEY_PREFIX = "call-room-profile:";
+
+function readSavedProfile(roomCode: string): SavedProfile | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(`${PROFILE_KEY_PREFIX}${roomCode}`);
+    if (!raw) return null;
+    const data = JSON.parse(raw) as { relationship?: unknown; memories?: unknown };
+    const relationship = typeof data.relationship === "string" ? data.relationship.trim() : "";
+    const memories = typeof data.memories === "string" ? data.memories.trim() : "";
+    // 没有称呼视为从未提交过，强制重新填写。
+    if (!relationship) return null;
+    return { relationship, memories };
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedProfile(roomCode: string, profile: SavedProfile) {
+  try {
+    window.localStorage.setItem(`${PROFILE_KEY_PREFIX}${roomCode}`, JSON.stringify(profile));
+  } catch {
+    /* 隐私模式等写入失败时仅保留内存配置 */
+  }
+}
+
 export default function CallRoom({ roomCode }: { roomCode: string }) {
   const codeValid = /^[A-Z0-9]{8}$/.test(roomCode);
   const supabaseReady = hasPublicSupabaseEnv();
@@ -99,6 +127,10 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const [textMode, setTextMode] = useState(false);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
+  // 资料填写表单：称呼/关系（必填）与专属回忆（选填）。
+  const [profileRelationship, setProfileRelationship] = useState("");
+  const [profileMemories, setProfileMemories] = useState("");
+  const [profileError, setProfileError] = useState("");
 
   const audioRef = useRef<HTMLAudioElement>(null);
   const localVideoRef = useRef<HTMLVideoElement>(null);
@@ -108,8 +140,10 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const playResolveRef = useRef<(() => void) | null>(null);
   const localStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const historyRef = useRef<ChatTurn[]>([]);
-  // 房间配置缓存（客户填写的身份称呼 / 专属回忆 / 音色）：进入房间时读一次，之后随每轮请求上传。
+  // 房间配置缓存（客户填写的身份称呼 / 专属回忆 / 音色）：资料提交后固定，之后随每轮请求上传。
   const roomConfigRef = useRef<{ systemPrompt: string; memories: string; voiceId: string } | null>(null);
+  // 资料是否已提交：提交前允许跟随房间行更新；提交后不再被每秒的 tick 覆盖。
+  const profileSubmittedRef = useRef(false);
 
   // 麦克风 + VAD
   const micOnRef = useRef(false);
@@ -173,7 +207,21 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
         return;
       }
       applyRoom(next);
-      setPhase("live");
+      // 本房间本设备已提交过资料才直接进通话；否则必须先停留在资料填写页。
+      const saved = readSavedProfile(roomCode);
+      if (saved) {
+        roomConfigRef.current = {
+          systemPrompt: buildSystemPrompt(saved.relationship, saved.memories),
+          memories: saved.memories,
+          voiceId: next.voice_id ?? "",
+        };
+        profileSubmittedRef.current = true;
+        setPhase("live");
+      } else {
+        // 预填后台可能已写入的专属回忆，称呼仍要求客户明确填写。
+        setProfileMemories(next.memories ?? "");
+        setPhase("profile");
+      }
     }
     void load();
 
@@ -257,12 +305,14 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   function applyRoom(next: Room) {
     setRoom(next);
     setSyncedAt(Date.now());
-    // 房间配置只在进入房间时读一次并缓存，后续每轮对话直接复用，免去逐句查库延迟。
-    roomConfigRef.current = {
-      systemPrompt: next.system_prompt ?? "",
-      memories: next.memories ?? "",
-      voiceId: next.voice_id ?? "",
-    };
+    // 资料提交前跟随房间行缓存；提交后以客户填写的资料为准，避免 tick 每秒覆盖。
+    if (!profileSubmittedRef.current) {
+      roomConfigRef.current = {
+        systemPrompt: next.system_prompt ?? "",
+        memories: next.memories ?? "",
+        voiceId: next.voice_id ?? "",
+      };
+    }
   }
 
   // 根据“麦克风 / 请求 / 播放”三个 ref 推导出展示状态。
@@ -743,6 +793,26 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     }
   }
 
+  // 资料表单提交：保存“称呼/关系 + 专属回忆”，立即进入通话并开始倒计时。
+  function submitProfile() {
+    const relationship = profileRelationship.trim();
+    if (!relationship) {
+      setProfileError("请先填写 TA 是你的谁，或你怎么称呼 TA。");
+      return;
+    }
+    const memories = profileMemories.trim();
+    roomConfigRef.current = {
+      systemPrompt: buildSystemPrompt(relationship, memories),
+      memories,
+      voiceId: room?.voice_id ?? "",
+    };
+    profileSubmittedRef.current = true;
+    writeSavedProfile(roomCode, { relationship, memories });
+    setProfileError("");
+    setPhase("live");
+    answer();
+  }
+
   // 接听：在用户手势内解锁音频、开启麦克风（VAD）与本地小窗，并激活房间开始控时。
   function answer() {
     if (closedRef.current || connected) return;
@@ -956,6 +1026,60 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       </div>
 
       <audio ref={audioRef} playsInline className="hidden" />
+
+      {/* 资料填写遮罩：本房间本设备未提交过称呼/回忆时强制停留在此，填完才接通并开始计时。 */}
+      {phase === "profile" ? (
+        <div className="absolute inset-0 z-50 overflow-y-auto bg-black text-white">
+          <div className="flex min-h-full items-center justify-center px-4 py-8">
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                submitProfile();
+              }}
+              className="w-full max-w-md rounded-3xl border border-white/10 bg-white/5 p-6"
+            >
+              <h1 className="text-xl font-semibold">先告诉我，TA 是谁？</h1>
+              <p className="mt-2 text-sm text-slate-300">
+                这些资料只保存在本机，用来让「TA」记得你们的关系和共同回忆。填完点下方按钮才会接通并开始计时。
+              </p>
+
+              <label className="mt-6 block text-sm text-slate-300" htmlFor="profile-relationship">
+                TA 是你的谁 / 你怎么称呼 TA
+                <input
+                  id="profile-relationship"
+                  value={profileRelationship}
+                  onChange={(event) => setProfileRelationship(event.target.value)}
+                  placeholder="例如：妈妈、奶奶、老朋友老张"
+                  autoComplete="off"
+                  className="mt-2 w-full rounded-xl border border-white/10 bg-white/10 px-4 py-3 text-base text-white placeholder:text-white/35 focus:border-emerald-400/60 focus:outline-none"
+                />
+              </label>
+
+              <label className="mt-4 block text-sm text-slate-300" htmlFor="profile-memories">
+                你们的专属回忆与特殊经历（选填）
+                <textarea
+                  id="profile-memories"
+                  value={profileMemories}
+                  onChange={(event) => setProfileMemories(event.target.value)}
+                  rows={4}
+                  placeholder="例如：最爱吃红烧肉，口头禅是「慢慢来」，最近刚搬了新家…"
+                  className="mt-2 w-full resize-none rounded-xl border border-white/10 bg-white/10 px-4 py-3 text-base text-white placeholder:text-white/35 focus:border-emerald-400/60 focus:outline-none"
+                />
+              </label>
+
+              {profileError ? <p className="mt-3 text-xs text-rose-300">{profileError}</p> : null}
+
+              <button
+                type="submit"
+                disabled={!profileRelationship.trim()}
+                className="mt-6 w-full rounded-full bg-emerald-500 py-3 text-sm font-semibold text-white shadow-lg transition active:scale-[0.99] disabled:opacity-50"
+              >
+                保存并开始通话
+              </button>
+            </form>
+          </div>
+        </div>
+      ) : null}
     </main>
   );
 }
