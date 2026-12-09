@@ -22,6 +22,12 @@ const LOCAL_START_DELAY_MS = 500;
 // 极短的静默 WAV：在“接听”手势内播放一次，解锁移动端音频自动播放权限（iOS Safari / 微信）。
 const SILENT_AUDIO =
   "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=";
+// “按住说话”兜底录音：优先明确指定编码，微信/安卓多为 webm，iOS 为 mp4。
+const RECORD_MIMES = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
+// 单次“按住说话”最长时间，防止误触导致超长录音。
+const MAX_RECORD_MS = 15000;
+// 小于该字节数视为“没说话”，直接提示重录，避免白发一次识别请求。
+const MIN_RECORD_BYTES = 1200;
 
 const STATUS_TEXT: Record<CallState, string> = {
   idle: "麦克风已关闭",
@@ -58,6 +64,31 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   return scope.SpeechRecognition ?? scope.webkitSpeechRecognition ?? null;
 }
 
+// 浏览器是否支持 MediaRecorder 录音（微信内置浏览器同样支持，作为语音识别兜底）。
+function hasMediaRecorder(): boolean {
+  if (typeof window === "undefined") return false;
+  return typeof window.MediaRecorder === "function" && typeof window.Blob === "function";
+}
+
+// 挑选当前浏览器支持的录音编码。
+function pickRecorderMime(): string {
+  if (!hasMediaRecorder()) return "";
+  for (const mime of RECORD_MIMES) {
+    if (window.MediaRecorder.isTypeSupported(mime)) return mime;
+  }
+  return "";
+}
+
+// 把录音 Blob 转成 base64 data URL，供后端语音识别接口使用。
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : "");
+    reader.onerror = () => resolve("");
+    reader.readAsDataURL(blob);
+  });
+}
+
 export default function CallRoom({ roomCode }: { roomCode: string }) {
   const codeValid = /^[A-Z0-9]{8}$/.test(roomCode);
   const supabaseReady = hasPublicSupabaseEnv();
@@ -74,6 +105,11 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const [callState, setCallState] = useState<CallState>("idle");
   const [errorMsg, setErrorMsg] = useState("");
   const [localError, setLocalError] = useState("");
+  // 兜底输入：录音状态、是否切到打字、文字草稿、识别请求进行中。
+  const [recording, setRecording] = useState(false);
+  const [textMode, setTextMode] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [asrBusy, setAsrBusy] = useState(false);
 
   const audioRef = useRef<HTMLAudioElement>(null);
   const localVideoRef = useRef<HTMLVideoElement>(null);
@@ -92,11 +128,26 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const localStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordStreamRef = useRef<MediaStream | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const recordActiveRef = useRef(false);
+  const recordCancelRef = useRef(false);
+  // 录音前若在自动收音，则录音结束后恢复，保证两种模式平滑切换。
+  const resumeAfterRef = useRef(false);
+  const recordTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 语音识别能力只在浏览器端探测（服务端与首帧固定为 false），避免 SSR 与客户端不一致。
   const sttSupported = useSyncExternalStore(
     () => () => undefined,
     () => Boolean(getSpeechRecognitionCtor()),
+    () => false,
+  );
+
+  // 录音兜底能力探测同理。
+  const canRecord = useSyncExternalStore(
+    () => () => undefined,
+    () => hasMediaRecorder(),
     () => false,
   );
 
@@ -187,6 +238,8 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       closedRef.current = true;
       clearTimers();
       abortRecognition();
+      stopRecording();
+      cleanupRecordStream();
       playResolveRef.current?.();
       if (el) {
         el.pause();
@@ -201,9 +254,11 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
     if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
     if (localStartTimerRef.current) clearTimeout(localStartTimerRef.current);
+    if (recordTimerRef.current) clearTimeout(recordTimerRef.current);
     silenceTimerRef.current = null;
     restartTimerRef.current = null;
     localStartTimerRef.current = null;
+    recordTimerRef.current = null;
   }
 
   function abortRecognition() {
@@ -388,10 +443,14 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       if (!closedRef.current) setErrorMsg("网络异常，请再说一次");
     } finally {
       requestingRef.current = false;
-      // 播放结束（或出错）后自动恢复监听。
-      if (!closedRef.current && listeningRef.current && !speakingRef.current) {
-        setCallState("listening");
-        startListening();
+      if (!closedRef.current) {
+        // 播放结束（或出错）后：开着麦克风就自动恢复监听，否则回到待机等手动发送。
+        if (listeningRef.current && !speakingRef.current) {
+          setCallState("listening");
+          startListening();
+        } else {
+          setCallState("idle");
+        }
       }
     }
   }
@@ -422,6 +481,153 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     });
   }
 
+  // ===== 兜底输入：按住说话（服务端识别）或直接打字发送，微信内置浏览器也能用 =====
+
+  function cleanupRecordStream() {
+    recordStreamRef.current?.getTracks().forEach((track) => track.stop());
+    recordStreamRef.current = null;
+  }
+
+  // 结束本次录音；onstop 里再决定是发送还是丢弃。
+  function stopRecording() {
+    if (recordTimerRef.current) {
+      clearTimeout(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    const recorder = recorderRef.current;
+    if (recorder && recorder.state !== "inactive") {
+      try {
+        recorder.stop();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  // 手指滑出按钮时取消本次录音，不发送。
+  function cancelRecording() {
+    recordCancelRef.current = true;
+    stopRecording();
+  }
+
+  // 录音结束：太短则提示重录，否则转 data URL 交给后端识别。
+  async function handleRecordingStop(blob: Blob) {
+    try {
+      if (closedRef.current) return;
+      if (recordCancelRef.current) {
+        recordCancelRef.current = false;
+        return;
+      }
+      if (blob.size < MIN_RECORD_BYTES) {
+        setErrorMsg("说话时间太短，请按住多说一会儿再松开");
+        return;
+      }
+      const dataUrl = await blobToDataUrl(blob);
+      if (!dataUrl) {
+        setErrorMsg("录音失败，请重试或改用打字");
+        return;
+      }
+      await transcribeAndDispatch(dataUrl);
+    } finally {
+      restoreListening();
+    }
+  }
+
+  // 把录音发给后端识别，拿到文字后复用听→想→说闭环。
+  async function transcribeAndDispatch(dataUrl: string) {
+    if (closedRef.current) return;
+    setAsrBusy(true);
+    setCallState("thinking");
+    try {
+      const response = await fetch("/api/bailian/asr", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ roomCode, audio: dataUrl }),
+      });
+      const body = (await response.json()) as { text?: string; error?: string };
+      if (closedRef.current) return;
+      if (!response.ok || !body.text) {
+        setErrorMsg(body.error || "没有听清，请再说一次");
+        return;
+      }
+      await sendTurn(body.text);
+    } catch {
+      if (!closedRef.current) setErrorMsg("识别失败，请重试或改用打字");
+    } finally {
+      setAsrBusy(false);
+    }
+  }
+
+  // 录音/识别结束后：原来开着麦克风就恢复自动收音，否则回到待机等下一次手动发送。
+  function restoreListening() {
+    if (closedRef.current) return;
+    if (resumeAfterRef.current) {
+      resumeAfterRef.current = false;
+      listeningRef.current = true;
+      setCallState("listening");
+      startListening();
+    } else {
+      setCallState("idle");
+    }
+  }
+
+  // 按住说话：开始录音。录音期间暂停自动收音，避免和 Web Speech 抢麦克风。
+  async function startRecording() {
+    if (closedRef.current || recordActiveRef.current || requestingRef.current) return;
+    setErrorMsg("");
+    if (listeningRef.current) {
+      resumeAfterRef.current = true;
+      listeningRef.current = false;
+      stopListening();
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (closedRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      recordStreamRef.current = stream;
+      const mime = pickRecorderMime();
+      const recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+      recorderRef.current = recorder;
+      chunksRef.current = [];
+      recordCancelRef.current = false;
+
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) chunksRef.current.push(event.data);
+      };
+      recorder.onstop = () => {
+        const baseMime = (recorder.mimeType || mime || "audio/webm").split(";")[0];
+        const blob = new Blob(chunksRef.current, { type: baseMime });
+        chunksRef.current = [];
+        recorderRef.current = null;
+        cleanupRecordStream();
+        recordActiveRef.current = false;
+        setRecording(false);
+        void handleRecordingStop(blob);
+      };
+
+      recordActiveRef.current = true;
+      setRecording(true);
+      recorder.start();
+      recordTimerRef.current = setTimeout(() => stopRecording(), MAX_RECORD_MS);
+    } catch {
+      cleanupRecordStream();
+      recordActiveRef.current = false;
+      setRecording(false);
+      restoreListening();
+      setErrorMsg("无法使用麦克风录音，请改用下方「打字」发送");
+    }
+  }
+
+  // 打字发送兜底。
+  function submitDraft() {
+    const text = draft.trim();
+    if (!text || requestingRef.current) return;
+    setDraft("");
+    void sendTurn(text);
+  }
+
   // 麦克风开关：控制自动收音。
   function toggleMic() {
     if (listeningRef.current) {
@@ -441,10 +647,16 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     setErrorMsg("");
     unlockAudio();
     setConnected(true);
-    setCallState("listening");
-    listeningRef.current = true;
-    startListening();
     void activateRoom();
+    // 支持自动语音识别才开麦；微信内置浏览器等不支持时保持待机，改用底部兜底输入。
+    if (sttSupported) {
+      setCallState("listening");
+      listeningRef.current = true;
+      startListening();
+    } else {
+      setCallState("idle");
+      listeningRef.current = false;
+    }
     if (localStartTimerRef.current) clearTimeout(localStartTimerRef.current);
     localStartTimerRef.current = setTimeout(() => {
       localStartTimerRef.current = null;
@@ -472,6 +684,8 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     setPhase("blocked");
     setMessage(reason);
     stopListening();
+    stopRecording();
+    cleanupRecordStream();
     clearTimers();
     const el = audioRef.current;
     if (el) {
@@ -503,6 +717,8 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   }
 
   const status = room?.status ?? "pending";
+  // 没有录音能力（或用户切到打字）时直接展示文字输入框。
+  const showTextInput = textMode || !canRecord;
 
   return (
     <main className="relative h-[100dvh] w-full overflow-hidden bg-black text-white">
@@ -544,18 +760,91 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
         </button>
       ) : null}
 
+      {/* 底部兜底：按住说话走后端识别，或直接打字发送（微信内置浏览器同样可用） */}
+      {connected ? (
+        <div className="absolute inset-x-0 bottom-28 z-20 mx-auto flex w-full max-w-md flex-col items-center gap-2 px-4">
+          {!sttSupported ? (
+            <p className="rounded-full bg-black/55 px-3 py-1 text-center text-[11px] text-amber-200">
+              当前浏览器不支持自动语音识别，请用下方「按住说话」或「打字」发送
+            </p>
+          ) : null}
+          <div className="flex w-full items-center gap-2">
+            {showTextInput ? (
+              <>
+                <input
+                  value={draft}
+                  onChange={(event) => setDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") submitDraft();
+                  }}
+                  placeholder="打字告诉亲人你想说的话…"
+                  className="min-w-0 flex-1 rounded-full bg-white/90 px-4 py-3 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={submitDraft}
+                  disabled={!draft.trim() || asrBusy}
+                  className="shrink-0 rounded-full bg-emerald-500 px-5 py-3 text-sm font-semibold text-white shadow-lg transition active:scale-95 disabled:opacity-50"
+                >
+                  发送
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onPointerDown={(event) => {
+                  event.preventDefault();
+                  void startRecording();
+                }}
+                onPointerUp={(event) => {
+                  event.preventDefault();
+                  stopRecording();
+                }}
+                onPointerLeave={() => {
+                  if (recordActiveRef.current) cancelRecording();
+                }}
+                onPointerCancel={() => {
+                  if (recordActiveRef.current) cancelRecording();
+                }}
+                onContextMenu={(event) => event.preventDefault()}
+                disabled={asrBusy}
+                style={{ touchAction: "none" }}
+                className={`flex-1 select-none rounded-full py-3 text-sm font-semibold text-white shadow-lg transition active:scale-[0.99] disabled:opacity-50 ${
+                  recording ? "bg-rose-500" : "bg-emerald-600"
+                }`}
+              >
+                {asrBusy ? "正在识别…" : recording ? "松开发送" : "按住说话"}
+              </button>
+            )}
+            {canRecord ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setTextMode((value) => !value);
+                  setDraft("");
+                }}
+                className="shrink-0 rounded-full bg-white/20 px-4 py-3 text-sm text-white backdrop-blur transition active:scale-95"
+              >
+                {showTextInput ? "录音" : "打字"}
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
       {/* 底部居中：微信风格圆形悬浮按钮 */}
       <div className="absolute inset-x-0 bottom-0 z-20 flex items-end justify-center gap-10 pb-10">
         {connected ? (
           <>
-            <RoundButton
-              label={callState !== "idle" ? "静音" : "开启麦克风"}
-              active={callState !== "idle"}
-              disabled={!sttSupported}
-              onClick={toggleMic}
-            >
-              {callState !== "idle" ? <IconMic /> : <IconMicOff />}
-            </RoundButton>
+            {sttSupported ? (
+              <RoundButton
+                label={callState !== "idle" ? "静音" : "开启麦克风"}
+                active={callState !== "idle"}
+                onClick={toggleMic}
+              >
+                {callState !== "idle" ? <IconMic /> : <IconMicOff />}
+              </RoundButton>
+            ) : null}
             <RoundButton label="挂断" variant="danger" onClick={() => shutdown("通话已结束。")}>
               <IconHangup />
             </RoundButton>
@@ -574,14 +863,6 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
           </button>
         )}
       </div>
-
-      {!sttSupported ? (
-        <div className="pointer-events-none absolute inset-x-0 bottom-28 z-20 flex justify-center px-6">
-          <p className="rounded-full bg-black/60 px-4 py-1 text-center text-xs text-amber-200">
-            当前浏览器不支持语音识别，请在微信外使用 Chrome / Safari 打开
-          </p>
-        </div>
-      ) : null}
 
       <audio ref={audioRef} playsInline className="hidden" />
     </main>
@@ -648,7 +929,7 @@ function Countdown({
 }
 
 const SMALL_CLASS =
-  "absolute bottom-32 right-4 z-20 h-40 w-28 overflow-hidden rounded-2xl border border-white/25 bg-slate-900 shadow-xl sm:h-52 sm:w-40";
+  "absolute bottom-52 right-4 z-20 h-40 w-28 overflow-hidden rounded-2xl border border-white/25 bg-slate-900 shadow-xl sm:h-52 sm:w-40";
 
 // 通话主画面：居中展示亲人头像，说话时加柔和呼吸光圈，等待时加声波律动，memo 化避免倒计时刷新重绘。
 const AvatarStage = memo(function AvatarStage({

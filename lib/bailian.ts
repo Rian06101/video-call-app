@@ -1,6 +1,6 @@
 // 阿里云百炼（Model Studio）服务端调用封装。
-// 注意：Qwen-Audio 系列（语音合成/识别）不支持 OpenAI 兼容协议，只能用 DashScope 原生协议；
-// 而 qwen-plus 文本模型走 OpenAI 兼容的 /chat/completions。本文件只在服务端运行，绝不导入到客户端。
+// 文本对话（qwen-plus）与语音识别（qwen3-asr-flash）走 OpenAI 兼容的 /chat/completions；
+// 语音合成（qwen-audio-3.1-tts-flash）只支持 DashScope 原生协议。本文件只在服务端运行，绝不导入到客户端。
 
 import { HISTORY_ROUNDS } from "@/lib/persona";
 
@@ -8,6 +8,7 @@ const FALLBACK_BASE_URL =
   "https://ws-m3ke84gn5ht4ujig.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
 const CHAT_MODEL = "qwen-plus";
 const TTS_MODEL = "qwen-audio-3.1-tts-flash";
+const ASR_MODEL = "qwen3-asr-flash";
 
 export type ChatTurn = { role: "user" | "assistant"; content: string };
 
@@ -64,6 +65,45 @@ export async function generateReply(
     throw new Error("百炼未返回有效回复");
   }
   return reply.trim();
+}
+
+// 听：把前端录制的音频（data URL）交给 qwen3-asr-flash 识别成文字。
+// 微信内置浏览器不支持 Web Speech API，这里走后端识别作为「按住说话」兜底。
+export async function transcribeAudio(audioDataUrl: string): Promise<string> {
+  const { apiKey, baseUrl } = readEnv();
+  if (!apiKey) throw new Error("服务器未配置 BAILIAN_API_KEY");
+
+  const response = await fetch(`${baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: ASR_MODEL,
+      messages: [
+        {
+          role: "user",
+          content: [{ type: "input_audio", input_audio: { data: audioDataUrl } }],
+        },
+      ],
+      asr_options: { enable_itn: false },
+    }),
+  });
+
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    throw new Error(`百炼语音识别失败(${response.status}) ${detail.slice(0, 200)}`);
+  }
+
+  const data = (await response.json()) as {
+    choices?: Array<{ message?: { content?: unknown } }>;
+  };
+  const text = data.choices?.[0]?.message?.content;
+  if (typeof text !== "string" || !text.trim()) {
+    throw new Error("没有听清，请再说一次");
+  }
+  return text.trim();
 }
 
 // 说：用当前房间音色把文本合成为语音，返回 data URL 可直接给前端播放。
