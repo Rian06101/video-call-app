@@ -8,6 +8,8 @@ export type Room = {
   client_name: string;
   voice_id: string | null;
   system_prompt: string | null;
+  // 客户专属记忆与特殊经历：创建房间时由管理员填写，通话时注入大模型上下文。
+  memories: string | null;
   avatar_url: string | null;
   total_seconds: number;
   remaining_seconds: number;

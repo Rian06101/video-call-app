@@ -22,6 +22,8 @@ create table if not exists public.rooms (
 alter table public.rooms add column if not exists voice_id text;
 alter table public.rooms add column if not exists system_prompt text;
 alter table public.rooms add column if not exists avatar_url text;
+-- 客户专属记忆与特殊经历：后台创建房间时填写，通话时注入大模型上下文。
+alter table public.rooms add column if not exists memories text;
 
 -- D-ID 数字人已下线，删除旧的 agent_id 列。
 alter table public.rooms drop column if exists agent_id;
@@ -45,6 +47,8 @@ create policy "rooms_select_public"
 -- 旧的三参数 / 四参数版本已被六参数版本取代，先删除避免重载歧义。
 drop function if exists public.create_room(text, text, integer);
 drop function if exists public.create_room(text, text, integer, text);
+-- 六参数版本升级为七参数版本（新增 p_memories），一并删除避免重载歧义。
+drop function if exists public.create_room(text, text, integer, text, text, text);
 
 create or replace function public.create_room(
   p_room_code text,
@@ -52,7 +56,8 @@ create or replace function public.create_room(
   p_total_seconds integer,
   p_voice_id text default null,
   p_system_prompt text default null,
-  p_avatar_url text default null
+  p_avatar_url text default null,
+  p_memories text default null
 )
 returns public.rooms
 language plpgsql
@@ -77,7 +82,8 @@ begin
     status,
     voice_id,
     system_prompt,
-    avatar_url
+    avatar_url,
+    memories
   )
   values (
     p_room_code,
@@ -87,7 +93,8 @@ begin
     'pending',
     nullif(btrim(coalesce(p_voice_id, '')), ''),
     nullif(btrim(coalesce(p_system_prompt, '')), ''),
-    nullif(btrim(coalesce(p_avatar_url, '')), '')
+    nullif(btrim(coalesce(p_avatar_url, '')), ''),
+    nullif(btrim(coalesce(p_memories, '')), '')
   )
   returning * into r;
 
@@ -253,14 +260,14 @@ begin
 end;
 $$;
 
-revoke all on function public.create_room(text, text, integer, text, text, text) from public;
+revoke all on function public.create_room(text, text, integer, text, text, text, text) from public;
 revoke all on function public.activate_room(text) from public;
 revoke all on function public.tick_room(text) from public;
 revoke all on function public.admin_toggle_pause(text) from public;
 revoke all on function public.admin_add_minute(text) from public;
 revoke all on function public.admin_end_room(text) from public;
 
-grant execute on function public.create_room(text, text, integer, text, text, text) to anon, authenticated;
+grant execute on function public.create_room(text, text, integer, text, text, text, text) to anon, authenticated;
 grant execute on function public.activate_room(text) to anon, authenticated;
 grant execute on function public.tick_room(text) to anon, authenticated;
 grant execute on function public.admin_toggle_pause(text) to anon, authenticated;

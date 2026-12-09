@@ -2,6 +2,7 @@
 
 import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { displayedSeconds, formatDuration, isRoomClosed } from "@/lib/format";
+import { HISTORY_ROUNDS } from "@/lib/persona";
 import { parseRoom } from "@/lib/parse-room";
 import { getSupabaseBrowser, hasPublicSupabaseEnv } from "@/lib/supabase/browser";
 import { INVALID_LINK_MESSAGE, type Room, type RoomStatus } from "@/lib/types";
@@ -21,6 +22,8 @@ const SILENT_AUDIO =
 const RECORD_MIMES = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
 // 小于该字节数视为“没说话”，直接丢弃，避免白发一次识别请求。
 const MIN_RECORD_BYTES = 1200;
+// 本地保留的对话记忆条数（12 轮 = 24 条），与服务端一致。
+const HISTORY_LIMIT = HISTORY_ROUNDS * 2;
 
 // ===== Web Audio VAD 参数：用麦克风音量实时判断说话/停顿，替代不可靠的 Web Speech API =====
 // VAD 检测间隔与启动阈值。
@@ -557,9 +560,9 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     // 打断上一轮还在播的语音，避免重叠。
     interruptPlayback();
 
-    const history = historyRef.current.slice(-12);
+    const history = historyRef.current.slice(-HISTORY_LIMIT);
     historyRef.current.push({ role: "user", content: clean });
-    historyRef.current = historyRef.current.slice(-12);
+    historyRef.current = historyRef.current.slice(-HISTORY_LIMIT);
 
     const controller = new AbortController();
     streamAbortRef.current = controller;
@@ -572,9 +575,19 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
         body: JSON.stringify({ roomCode, text: clean, history }),
         signal: controller.signal,
       });
-      if (!response.ok || !response.body) {
+      if (!response.ok) {
         const detail = (await response.json().catch(() => null)) as { error?: string } | null;
         setErrorMsg(detail?.error || "亲人暂时没听清，请再说一次");
+        return;
+      }
+      // 非流式 JSON 响应只可能是「无效杂音已被拦截」，静默忽略，绝不乱回复。
+      const contentType = response.headers.get("content-type") ?? "";
+      if (!contentType.includes("ndjson")) {
+        await response.json().catch(() => null);
+        return;
+      }
+      if (!response.body) {
+        setErrorMsg("亲人暂时没听清，请再说一次");
         return;
       }
       const reader = response.body.getReader();
@@ -608,7 +621,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     } finally {
       if (reply) {
         historyRef.current.push({ role: "assistant", content: reply });
-        historyRef.current = historyRef.current.slice(-12);
+        historyRef.current = historyRef.current.slice(-HISTORY_LIMIT);
       }
       if (streamAbortRef.current === controller) streamAbortRef.current = null;
       // 仅当仍是当前代次时才复位状态；被打断的旧轮次不得覆盖新一轮。

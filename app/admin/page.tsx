@@ -104,6 +104,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
   const [voiceId, setVoiceId] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
   const [avatarUrl, setAvatarUrl] = useState("");
+  const [memories, setMemories] = useState("");
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState("");
   const [createdUrl, setCreatedUrl] = useState("");
@@ -190,7 +191,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
       const response = await fetch("/api/admin/rooms", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clientName, minutes: Number(minutes), voiceId, systemPrompt, avatarUrl }),
+        body: JSON.stringify({ clientName, minutes: Number(minutes), voiceId, systemPrompt, avatarUrl, memories }),
       });
       const body = (await response.json()) as { room?: Room; error?: string };
       if (!response.ok || !body.room) {
@@ -202,6 +203,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
       setCreatedUrl(`${window.location.origin}/room/${room.room_code}`);
       setClientName("");
       setAvatarUrl("");
+      setMemories("");
     } catch {
       setFormError("网络异常，请重试");
     } finally {
@@ -314,6 +316,19 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
             className="mt-2 w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2 leading-6 outline-none focus:border-indigo-400"
             placeholder="留空则用默认人设提示词"
           />
+        </label>
+        <label className="mt-4 block text-sm text-slate-300">
+          客户专属记忆与特殊经历（可选）
+          <textarea
+            value={memories}
+            onChange={(event) => setMemories(event.target.value)}
+            rows={4}
+            className="mt-2 w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2 leading-6 outline-none focus:border-indigo-400"
+            placeholder="例如：乳名叫“妞妞”；最爱吃奶奶做的红烧肉；女儿小名朵朵；忌讳提老伴已过世；最近感冒刚好；口头禅是“这日子可真美”……"
+          />
+          <span className="mt-1 block text-xs text-slate-500">
+            通话时亲人会像老家人一样自然提起这些往事与细节，增强真实亲切感。
+          </span>
         </label>
         {formError ? <p className="mt-3 text-sm text-rose-300">{formError}</p> : null}
         {createdUrl ? (

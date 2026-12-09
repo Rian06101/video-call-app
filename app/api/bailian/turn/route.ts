@@ -1,8 +1,14 @@
 import { NextResponse } from "next/server";
-import { generateReplyStream, synthesizeSpeech, type ChatTurn } from "@/lib/bailian";
+import {
+  generateReplyStream,
+  synthesizeSpeech,
+  TTS_STYLE_DEFAULT,
+  TTS_STYLE_SOOTHING,
+  type ChatTurn,
+} from "@/lib/bailian";
 import { isRoomClosed } from "@/lib/format";
 import { parseRoom } from "@/lib/parse-room";
-import { DEFAULT_SYSTEM_PROMPT } from "@/lib/persona";
+import { DEFAULT_SYSTEM_PROMPT, HISTORY_ROUNDS } from "@/lib/persona";
 import { getSupabaseServer } from "@/lib/supabase/server";
 import { INVALID_LINK_MESSAGE } from "@/lib/types";
 
@@ -10,8 +16,28 @@ import { INVALID_LINK_MESSAGE } from "@/lib/types";
 const SENTENCE_END = /[。！？!?；;，,、\n]/;
 // 长时间没有出现标点时强制切分，保证首句不会无限等待。
 const MAX_SENTENCE_CHARS = 30;
+// 情绪安抚标记：模型判断用户情绪低落时会把回复以此标记开头，此标记不会被合成朗读。
+const CALM_MARKER = "[[CALM]]";
+// 无意义语气字（单独出现时视为杂音，不触发回复）。
+const FILLER_CHARS = /^[嗯啊哦呃唉呀嗨嘿诶咦唔噢喔咿嗷哎嘛呐咯嘞嘢哼啧]+$/;
 
-// 只保留最近 6 轮（12 条）合法的对话消息，避免被超长历史拖慢。
+// 无效杂音过滤：空、纯标点/符号、或单个无意义语气字，直接拦截，绝不请求大模型乱回复。
+function isMeaningfulSpeech(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  const stripped = trimmed.replace(/[\p{P}\p{S}\s]/gu, "");
+  if (!stripped) return false; // 纯标点或符号
+  if (!/[\p{L}\p{N}]/u.test(stripped)) return false; // 没有任何文字或数字
+  if (stripped.length === 1 && FILLER_CHARS.test(stripped)) return false; // 单字语气杂音
+  return true;
+}
+
+// 去掉安抚标记，得到真正要说出口的文本。
+function stripCalmMarker(value: string): string {
+  return value.replace(/^\s*\[\[CALM\]\]\s*/, "").trim();
+}
+
+// 只保留最近 12 轮（24 条）合法的对话消息，兼顾记忆与延迟。
 function sanitizeHistory(value: unknown): ChatTurn[] {
   if (!Array.isArray(value)) return [];
   const turns: ChatTurn[] = [];
@@ -23,7 +49,7 @@ function sanitizeHistory(value: unknown): ChatTurn[] {
       turns.push({ role, content: content.trim().slice(0, 500) });
     }
   }
-  return turns.slice(-12);
+  return turns.slice(-HISTORY_ROUNDS * 2);
 }
 
 // 听->想->说 的流式一体化端点：大模型开启 stream:true 逐字返回，这里按标点实时切句，
@@ -42,8 +68,9 @@ export async function POST(request: Request) {
   }
 
   const text = typeof body.text === "string" ? body.text.trim() : "";
-  if (!text) {
-    return NextResponse.json({ error: "没有识别到语音内容" }, { status: 400 });
+  // 空、纯标点或单字杂音：直接拦截，返回 skipped 让前端静默忽略。
+  if (!isMeaningfulSpeech(text)) {
+    return NextResponse.json({ skipped: true });
   }
   const history = sanitizeHistory(body.history);
 
@@ -65,7 +92,12 @@ export async function POST(request: Request) {
     if (!room || isRoomClosed(room.status, room.remaining_seconds)) {
       return NextResponse.json({ error: INVALID_LINK_MESSAGE }, { status: 403 });
     }
-    systemPrompt = room.system_prompt?.trim() || DEFAULT_SYSTEM_PROMPT;
+    // 把该客户的专属记忆与特殊经历注入上下文，让模型像老家人一样自然提起往事。
+    const memory = room.memories?.trim() ?? "";
+    const memoryBlock = memory
+      ? `\n\n【这位亲人的专属记忆与特殊经历】\n${memory}\n请像老家人一样，自然地、不经意地在聊天里多提到这些共同往事、乳名和口头禅，切忌生硬罗列。`
+      : "";
+    systemPrompt = (room.system_prompt?.trim() || DEFAULT_SYSTEM_PROMPT) + memoryBlock;
     voiceId = room.voice_id ?? "";
   } catch (error) {
     const message = error instanceof Error ? error.message : "生成回复失败";
@@ -94,14 +126,18 @@ export async function POST(request: Request) {
       let chain: Promise<void> = Promise.resolve();
       let index = 0;
       let sentenceBuffer = "";
+      // 情绪状态：解析到安抚标记后，本轮所有短句都切换成心疼、慢速的语音。
+      let markerResolved = false;
+      let soothing = false;
 
       const enqueueSentence = (raw: string) => {
         const sentence = raw.trim();
         if (!sentence) return;
         const currentIndex = index;
         index += 1;
+        const style = soothing ? TTS_STYLE_SOOTHING : TTS_STYLE_DEFAULT;
         // 立刻发起 TTS（并发进行），再按句序等待结果并下发。
-        const tts = synthesizeSpeech(sentence, voiceId).catch(() => null);
+        const tts = synthesizeSpeech(sentence, voiceId, style).catch(() => null);
         chain = chain.then(async () => {
           if (closed) return;
           const result = await tts;
@@ -115,27 +151,45 @@ export async function POST(request: Request) {
         });
       };
 
+      // 收到增量：先解析开头可能的安抚标记，再按标点实时切句。
+      const handleDelta = (delta: string) => {
+        sentenceBuffer += delta;
+
+        if (!markerResolved) {
+          const leading = sentenceBuffer.replace(/^\s+/, "");
+          const probe = leading.slice(0, CALM_MARKER.length);
+          // 仍可能是标记的一部分：先不切句，等更多增量，避免标记被念出来。
+          if (leading.length < CALM_MARKER.length && CALM_MARKER.startsWith(probe)) return;
+          if (leading.startsWith(CALM_MARKER)) {
+            soothing = true;
+            sentenceBuffer = leading.slice(CALM_MARKER.length);
+          } else {
+            sentenceBuffer = leading;
+          }
+          markerResolved = true;
+        }
+
+        // 抽干缓冲区里所有已经完整的短句。
+        for (;;) {
+          const match = sentenceBuffer.search(SENTENCE_END);
+          if (match < 0) break;
+          enqueueSentence(sentenceBuffer.slice(0, match + 1));
+          sentenceBuffer = sentenceBuffer.slice(match + 1);
+        }
+        // 长时间无标点：强制按长度切分，避免首句迟迟不发。
+        while (sentenceBuffer.length >= MAX_SENTENCE_CHARS) {
+          enqueueSentence(sentenceBuffer.slice(0, MAX_SENTENCE_CHARS));
+          sentenceBuffer = sentenceBuffer.slice(MAX_SENTENCE_CHARS);
+        }
+      };
+
       try {
-        const reply = await generateReplyStream(systemPrompt, history, text, (delta) => {
-          sentenceBuffer += delta;
-          // 抽干缓冲区里所有已经完整的短句。
-          for (;;) {
-            const match = sentenceBuffer.search(SENTENCE_END);
-            if (match < 0) break;
-            enqueueSentence(sentenceBuffer.slice(0, match + 1));
-            sentenceBuffer = sentenceBuffer.slice(match + 1);
-          }
-          // 长时间无标点：强制按长度切分，避免首句迟迟不发。
-          while (sentenceBuffer.length >= MAX_SENTENCE_CHARS) {
-            enqueueSentence(sentenceBuffer.slice(0, MAX_SENTENCE_CHARS));
-            sentenceBuffer = sentenceBuffer.slice(MAX_SENTENCE_CHARS);
-          }
-        });
+        const full = await generateReplyStream(systemPrompt, history, text, handleDelta);
 
         enqueueSentence(sentenceBuffer);
         sentenceBuffer = "";
         await chain;
-        send({ type: "done", reply });
+        send({ type: "done", reply: stripCalmMarker(full) });
       } catch (error) {
         send({ type: "error", message: error instanceof Error ? error.message : "生成回复失败" });
       } finally {

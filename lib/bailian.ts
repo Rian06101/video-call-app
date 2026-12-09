@@ -12,6 +12,21 @@ const ASR_MODEL = "qwen3-asr-flash";
 
 export type ChatTurn = { role: "user" | "assistant"; content: string };
 
+// 高情感语音合成参数：默认语速 1.16（接近真人自然聊天的轻快节奏），
+// 并传入亲切温暖的口语情感指令；当用户情绪低落需要安抚时切换到更慢、更温柔的安抚风格。
+export type TtsStyle = { rate: number; instruction: string };
+
+export const TTS_STYLE_DEFAULT: TtsStyle = {
+  rate: 1.16,
+  instruction:
+    "请用亲切温暖、口语化的家常语气，像和最亲近的家人打电话闲聊一样自然轻快地说，别像播报。",
+};
+
+export const TTS_STYLE_SOOTHING: TtsStyle = {
+  rate: 1.02,
+  instruction: "请用心疼、轻柔、慢声细语安慰亲人的温柔口吻，语气柔软有温度，慢慢的。",
+};
+
 function readEnv() {
   const apiKey = (process.env.BAILIAN_API_KEY ?? "").trim();
   const baseUrl = ((process.env.BAILIAN_BASE_URL ?? "").trim() || FALLBACK_BASE_URL).replace(/\/+$/, "");
@@ -139,9 +154,11 @@ export async function transcribeAudio(audioDataUrl: string): Promise<string> {
 }
 
 // 说：用当前房间音色把文本合成为语音，返回 data URL 可直接给前端播放。
+// 通过 rate（语速）与 instruction（自然语言情感指令）控制高情感表达，随情绪实时变化。
 export async function synthesizeSpeech(
   text: string,
   voiceId: string,
+  style: TtsStyle = TTS_STYLE_DEFAULT,
 ): Promise<{ base64: string; mime: string }> {
   const { apiKey, baseUrl, defaultVoiceId } = readEnv();
   if (!apiKey) throw new Error("服务器未配置 BAILIAN_API_KEY");
@@ -160,7 +177,14 @@ export async function synthesizeSpeech(
     },
     body: JSON.stringify({
       model: TTS_MODEL,
-      input: { text, voice, format: "mp3", sample_rate: 24000 },
+      input: {
+        text,
+        voice,
+        format: "mp3",
+        sample_rate: 24000,
+        rate: style.rate,
+        instruction: style.instruction,
+      },
     }),
   });
 

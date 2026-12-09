@@ -23,6 +23,7 @@ export function parseRoom(data: unknown): Room | null {
     client_name: candidate.client_name,
     voice_id: typeof candidate.voice_id === "string" ? candidate.voice_id : null,
     system_prompt: typeof candidate.system_prompt === "string" ? candidate.system_prompt : null,
+    memories: typeof candidate.memories === "string" ? candidate.memories : null,
     avatar_url: typeof candidate.avatar_url === "string" ? candidate.avatar_url : null,
     total_seconds: candidate.total_seconds,
     remaining_seconds: candidate.remaining_seconds,
