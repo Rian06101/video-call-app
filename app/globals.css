@@ -27,3 +27,14 @@ body {
     transform: scaleY(1);
   }
 }
+
+/* 接通但双方都没在说话时，头像的轻微呼吸感，避免画面完全静止。 */
+@keyframes avatar-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.015);
+  }
+}

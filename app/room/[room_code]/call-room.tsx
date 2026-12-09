@@ -105,6 +105,17 @@ function writeSavedProfile(roomCode: string, profile: SavedProfile) {
   }
 }
 
+// 统一调用服务端 D-ID 代理：API Key 只在服务端，前端只做 WebRTC 协商/说话指令。
+async function didRequest(action: string, payload: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  const response = await fetch("/api/did/streams", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action, ...payload }),
+  });
+  if (!response.ok) throw new Error(`D-ID ${action} 失败(${response.status})`);
+  return (await response.json()) as Record<string, unknown>;
+}
+
 export default function CallRoom({ roomCode }: { roomCode: string }) {
   const codeValid = /^[A-Z0-9]{8}$/.test(roomCode);
   const supabaseReady = hasPublicSupabaseEnv();
@@ -118,6 +129,8 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const [room, setRoom] = useState<Room | null>(null);
   const [syncedAt, setSyncedAt] = useState(() => Date.now());
   const [connected, setConnected] = useState(false);
+  // 数字人视频是否已就绪：就绪后主画面切换为 D-ID 实时视频，否则显示动画头像。
+  const [avatarVideoOn, setAvatarVideoOn] = useState(false);
   const [callState, setCallState] = useState<CallState>("idle");
   const [errorMsg, setErrorMsg] = useState("");
   const [localError, setLocalError] = useState("");
@@ -173,6 +186,18 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const streamAbortRef = useRef<AbortController | null>(null);
   // 对话轮次代次号：打断/新一轮会自增，用于让被打断的旧轮次不再改动状态。
   const turnGenRef = useRef(0);
+
+  // 照片驱动数字人（D-ID Streams WebRTC）：会话连接、声音输出节点与“正在说话”状态。
+  const avatarVideoRef = useRef<HTMLVideoElement>(null);
+  const didSessionRef = useRef<{
+    pc: RTCPeerConnection;
+    streamId: string;
+    sessionId: string;
+    ctx: AudioContext | null;
+    audioSource: MediaStreamAudioSourceNode | null;
+  } | null>(null);
+  const avatarSpeakingRef = useRef(false);
+  const avatarSpeakTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 录音能力只在浏览器端探测（服务端与首帧固定为 false），避免 SSR 与客户端不一致。
   const canRecord = useSyncExternalStore(
@@ -275,7 +300,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, room?.status, roomCode]);
 
-  // 离开页面时兜底释放 VAD、播放队列与本地摄像头。
+  // 离开页面时兜底释放 VAD、播放队列、数字人连接与本地摄像头。
   useEffect(() => {
     const el = audioRef.current;
     return () => {
@@ -285,6 +310,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       teardownAudio();
       streamAbortRef.current?.abort();
       interruptPlayback();
+      teardownDigitalHuman(false);
       if (el) {
         el.pause();
         el.removeAttribute("src");
@@ -315,10 +341,10 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     }
   }
 
-  // 根据“麦克风 / 请求 / 播放”三个 ref 推导出展示状态。
+  // 根据“麦克风 / 请求 / 播放 / 数字人说话”四个状态推导出展示状态。
   function refreshState() {
     if (closedRef.current) return;
-    if (playingRef.current) setCallState("speaking");
+    if (playingRef.current || avatarSpeakingRef.current) setCallState("speaking");
     else if (busyRef.current) setCallState("thinking");
     else if (micOnRef.current) setCallState("listening");
     else setCallState("idle");
@@ -464,7 +490,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     const rms = Math.sqrt(sum / buf.length);
 
     // 亲人正在说话或处理请求时暂停采集，避免把自己的声音当成客户说话（防回音）。
-    if (busyRef.current || playingRef.current) {
+    if (busyRef.current || playingRef.current || avatarSpeakingRef.current) {
       speechFramesRef.current = 0;
       if (recordingRef.current) finishUtterance(true);
       return;
@@ -661,14 +687,18 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
           buffer = buffer.slice(newlineIndex + 1);
           newlineIndex = buffer.indexOf("\n");
           if (!line) continue;
-          let event: { type?: string; audio?: string; reply?: string; message?: string };
+          let event: { type?: string; audio?: string; text?: string; reply?: string; message?: string };
           try {
             event = JSON.parse(line) as typeof event;
           } catch {
             continue;
           }
-          if (event.type === "audio" && event.audio) enqueueAudio(event.audio);
-          else if (event.type === "done" && typeof event.reply === "string") reply = event.reply;
+          if (event.type === "audio" && event.audio) {
+            const sentence = typeof event.text === "string" ? event.text : "";
+            // 数字人已就绪时按句驱动它张嘴说话；否则用高情感 TTS 音频本地播放。
+            if (sentence && didSessionRef.current) speakWithAvatar(sentence, event.audio);
+            else enqueueAudio(event.audio);
+          } else if (event.type === "done" && typeof event.reply === "string") reply = event.reply;
           else if (event.type === "error") setErrorMsg(event.message || "生成回复失败");
         }
       }
@@ -762,6 +792,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     streamAbortRef.current = null;
     busyRef.current = false;
     setBusy(false);
+    stopAvatarSpeaking();
     interruptPlayback();
     refreshState();
   }
@@ -813,11 +844,184 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     answer();
   }
 
+  // ===== 照片驱动数字人（D-ID Streams WebRTC）=====
+
+  function stopAvatarSpeaking() {
+    if (avatarSpeakTimerRef.current) {
+      clearTimeout(avatarSpeakTimerRef.current);
+      avatarSpeakTimerRef.current = null;
+    }
+    avatarSpeakingRef.current = false;
+  }
+
+  // D-ID 在服务端按顺序排队播报，前端按文本长度粗略标记“正在说话”，用于状态提示与防回音。
+  function pulseAvatarSpeaking(text: string) {
+    if (avatarSpeakTimerRef.current) clearTimeout(avatarSpeakTimerRef.current);
+    avatarSpeakingRef.current = true;
+    refreshState();
+    const duration = Math.min(15000, Math.max(1500, text.length * 190));
+    avatarSpeakTimerRef.current = setTimeout(() => {
+      avatarSpeakTimerRef.current = null;
+      avatarSpeakingRef.current = false;
+      refreshState();
+    }, duration);
+  }
+
+  function teardownDigitalHuman(closeRemote = true) {
+    const session = didSessionRef.current;
+    didSessionRef.current = null;
+    setAvatarVideoOn(false);
+    stopAvatarSpeaking();
+    if (!session) return;
+    try {
+      session.audioSource?.disconnect();
+    } catch {
+      /* ignore */
+    }
+    void session.ctx?.close().catch(() => undefined);
+    try {
+      session.pc.ontrack = null;
+      session.pc.onicecandidate = null;
+      session.pc.onconnectionstatechange = null;
+      session.pc.close();
+    } catch {
+      /* ignore */
+    }
+    const el = avatarVideoRef.current;
+    if (el) el.srcObject = null;
+    if (closeRemote) {
+      void didRequest("close", { streamId: session.streamId, sessionId: session.sessionId }).catch(
+        () => undefined,
+      );
+    }
+  }
+
+  // 用房间里的亲人头像创建 D-ID 实时数字人，建立 WebRTC 播放流；失败则保持头像动画降级。
+  async function startDigitalHuman(sourceUrl: string) {
+    if (didSessionRef.current || closedRef.current) return;
+    if (typeof window === "undefined" || typeof window.RTCPeerConnection !== "function") return;
+
+    // 在「接听 / 保存并开始通话」的用户手势内创建并唤醒 AudioContext，
+    // 数字人的声音直接走这里输出，绕开 iOS / 微信对异步自动播放的限制。
+    const Ctor = getAudioContextCtor();
+    let ctx: AudioContext | null = null;
+    try {
+      ctx = Ctor ? new Ctor() : null;
+      void ctx?.resume().catch(() => undefined);
+    } catch {
+      ctx = null;
+    }
+
+    try {
+      const created = await didRequest("create", { sourceUrl });
+      const streamId = typeof created.id === "string" ? created.id : "";
+      const sessionId = typeof created.session_id === "string" ? created.session_id : "";
+      const offer = created.offer as RTCSessionDescriptionInit | null | undefined;
+      if (!streamId || !sessionId || !offer?.sdp) throw new Error("D-ID 会话参数不完整");
+      if (closedRef.current) {
+        void didRequest("close", { streamId, sessionId }).catch(() => undefined);
+        void ctx?.close().catch(() => undefined);
+        return;
+      }
+
+      const iceServers = Array.isArray(created.ice_servers) ? (created.ice_servers as RTCIceServer[]) : [];
+      const pc = new window.RTCPeerConnection({ iceServers });
+      const session = {
+        pc,
+        streamId,
+        sessionId,
+        ctx,
+        audioSource: null as MediaStreamAudioSourceNode | null,
+      };
+      didSessionRef.current = session;
+
+      pc.ontrack = (event) => {
+        const [stream] = event.streams;
+        if (!stream) return;
+        const el = avatarVideoRef.current;
+        if (el) {
+          if (el.srcObject !== stream) el.srcObject = stream;
+          // 有 AudioContext 时声音走 Web Audio、视频保持静音；没有则退回视频元素自带音轨。
+          el.muted = !ctx;
+          void el.play().catch(() => undefined);
+        }
+        if (event.track.kind === "audio" && ctx && !session.audioSource) {
+          try {
+            session.audioSource = ctx.createMediaStreamSource(stream);
+            session.audioSource.connect(ctx.destination);
+          } catch {
+            /* 无法接管音频时至少保留画面 */
+          }
+        }
+        setAvatarVideoOn(true);
+      };
+      pc.onicecandidate = (event) => {
+        if (!event.candidate) return;
+        void didRequest("ice", {
+          streamId,
+          sessionId,
+          candidate: event.candidate.toJSON(),
+        }).catch(() => undefined);
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+          if (didSessionRef.current?.pc === pc) teardownDigitalHuman();
+        }
+      };
+
+      await pc.setRemoteDescription(offer);
+      const answerDesc = await pc.createAnswer();
+      await pc.setLocalDescription(answerDesc);
+      await didRequest("sdp", {
+        streamId,
+        sessionId,
+        answer: { type: answerDesc.type, sdp: answerDesc.sdp },
+      });
+    } catch (error) {
+      console.warn("数字人视频加载失败，已降级为亲人头像动画", error);
+      const hadSession = didSessionRef.current !== null;
+      teardownDigitalHuman();
+      // 会话还没建立就失败时，手动释放手势内创建的 AudioContext，避免泄漏。
+      if (!hadSession) void ctx?.close().catch(() => undefined);
+    }
+  }
+
+  // 把一句回复交给数字人张嘴说出；驱动失败则降级为本地音频，保证客户仍能听到。
+  function speakWithAvatar(text: string, audio: string) {
+    const session = didSessionRef.current;
+    if (!session) {
+      enqueueAudio(audio);
+      return;
+    }
+    pulseAvatarSpeaking(text);
+    void didRequest("talk", { streamId: session.streamId, sessionId: session.sessionId, text }).catch(
+      () => {
+        if (didSessionRef.current !== session) return;
+        teardownDigitalHuman();
+        enqueueAudio(audio);
+      },
+    );
+  }
+
+  // 预热音频通路：手势内解锁 <audio> 自动播放并唤醒 Web Audio，避免首句被吞或起播卡顿。
+  function prewarmPlayback() {
+    unlockAudio();
+    const Ctor = getAudioContextCtor();
+    if (!Ctor) return;
+    try {
+      const ctx = new Ctor();
+      void ctx.resume().catch(() => undefined);
+      setTimeout(() => void ctx.close().catch(() => undefined), 1500);
+    } catch {
+      /* ignore */
+    }
+  }
+
   // 接听：在用户手势内解锁音频、开启麦克风（VAD）与本地小窗，并激活房间开始控时。
   function answer() {
     if (closedRef.current || connected) return;
     setErrorMsg("");
-    unlockAudio();
+    prewarmPlayback();
     setConnected(true);
     void activateRoom();
     if (canRecord) {
@@ -825,6 +1029,10 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     } else {
       setTextMode(true);
       refreshState();
+    }
+    // 有亲人头像时启动照片驱动的数字人视频；未配置或失败自动停留在头像动画。
+    if (room?.avatar_url) {
+      void startDigitalHuman(room.avatar_url);
     }
     if (localStartTimerRef.current) clearTimeout(localStartTimerRef.current);
     localStartTimerRef.current = setTimeout(() => {
@@ -858,6 +1066,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     finishUtterance(true);
     teardownAudio();
     interruptPlayback();
+    teardownDigitalHuman();
     const el = audioRef.current;
     if (el) {
       el.pause();
@@ -906,6 +1115,8 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
         avatarUrl={room?.avatar_url ?? ""}
         callState={callState}
         connected={connected}
+        videoRef={avatarVideoRef}
+        videoOn={avatarVideoOn}
       />
 
       {/* 顶部居中：极简倒计时 */}
@@ -1025,7 +1236,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
         )}
       </div>
 
-      <audio ref={audioRef} playsInline className="hidden" />
+      <audio ref={audioRef} playsInline preload="auto" className="hidden" />
 
       {/* 资料填写遮罩：本房间本设备未提交过称呼/回忆时强制停留在此，填完才接通并开始计时。 */}
       {phase === "profile" ? (
@@ -1148,18 +1359,25 @@ function Countdown({
 const SMALL_CLASS =
   "absolute bottom-52 right-4 z-20 h-40 w-28 overflow-hidden rounded-2xl border border-white/25 bg-slate-900 shadow-xl sm:h-52 sm:w-40";
 
-// 通话主画面：居中展示亲人头像，说话时加柔和呼吸光圈，等待时加声波律动，memo 化避免倒计时刷新重绘。
+// 通话主画面：优先播放照片驱动的数字人实时视频；未就绪时显示带呼吸/波纹动画的亲人头像。
+// memo 化避免倒计时每秒刷新导致重绘。
 const AvatarStage = memo(function AvatarStage({
   avatarUrl,
   callState,
   connected,
+  videoRef,
+  videoOn,
 }: {
   avatarUrl: string;
   callState: CallState;
   connected: boolean;
+  videoRef: React.RefObject<HTMLVideoElement | null>;
+  videoOn: boolean;
 }) {
   const speaking = callState === "speaking";
   const activeBars = callState === "listening" || speaking;
+  // 接通但未说话时，头像缓慢呼吸，避免画面完全静止（数字人视频就绪后不需要）。
+  const idleBreathing = connected && !speaking && !videoOn;
 
   return (
     <div className="absolute inset-0 z-0 flex flex-col items-center justify-center overflow-hidden bg-gradient-to-b from-slate-900 via-slate-950 to-black">
@@ -1174,16 +1392,32 @@ const AvatarStage = memo(function AvatarStage({
         <div
           className={`relative h-full w-full overflow-hidden rounded-full border-2 bg-slate-800 shadow-2xl transition-colors ${
             speaking ? "border-emerald-300/70" : "border-white/15"
-          }`}
+          } ${idleBreathing ? "animate-[avatar-breathe_4.5s_ease-in-out_infinite]" : ""}`}
         >
           {avatarUrl ? (
             // eslint-disable-next-line @next/next/no-img-element
-            <img src={avatarUrl} alt="亲人头像" className="h-full w-full object-cover" />
+            <img
+              src={avatarUrl}
+              alt="亲人头像"
+              className={`h-full w-full object-cover transition-opacity duration-700 ${
+                videoOn ? "opacity-0" : "opacity-100"
+              }`}
+            />
           ) : (
             <div className="flex h-full w-full items-center justify-center">
               <IconAvatar />
             </div>
           )}
+          {/* D-ID 实时视频常驻 DOM（静音），就绪后淡入覆盖头像；声音由 Web Audio 输出。 */}
+          <video
+            ref={videoRef}
+            muted
+            playsInline
+            autoPlay
+            className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-700 ${
+              videoOn ? "opacity-100" : "opacity-0"
+            }`}
+          />
         </div>
       </div>
 

@@ -10,10 +10,10 @@ import { buildSystemPrompt, HISTORY_ROUNDS } from "@/lib/persona";
 
 // 句子切分：遇到这些标点（含中文逗号、顿号）即视为一个短句结束。
 const SENTENCE_END = /[。！？!?；;，,、\n]/;
-// 首句阈值压到 8 字：即使模型开头一连串没有标点，也立刻切出第一句去合成，抢首字延迟。
-const FIRST_CHUNK_CHARS = 8;
-// 后续句子无标点时的强制切分阈值（略大，避免语音过于细碎影响连贯）。
-const MAX_SENTENCE_CHARS = 16;
+// 首句阈值压到 6 字：即使模型开头一连串没有标点，也立刻切出第一句去合成，抢首字延迟。
+const FIRST_CHUNK_CHARS = 6;
+// 后续句子无标点时的强制切分阈值（配合人设“每句 ≤15 字”，保证语音短促连贯）。
+const MAX_SENTENCE_CHARS = 12;
 // 情绪安抚标记：模型判断用户情绪低落时会把回复以此标记开头，此标记不会被合成朗读。
 const CALM_MARKER = "[[CALM]]";
 // 无意义语气字（单独出现时视为杂音，不触发回复）。
