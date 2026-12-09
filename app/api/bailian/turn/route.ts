@@ -6,7 +6,7 @@ import {
   TTS_STYLE_SOOTHING,
   type ChatTurn,
 } from "@/lib/bailian";
-import { DEFAULT_SYSTEM_PROMPT, HISTORY_ROUNDS } from "@/lib/persona";
+import { buildSystemPrompt, HISTORY_ROUNDS } from "@/lib/persona";
 
 // 句子切分：遇到这些标点（含中文逗号、顿号）即视为一个短句结束。
 const SENTENCE_END = /[。！？!?；;，,、\n]/;
@@ -35,14 +35,14 @@ function stripCalmMarker(value: string): string {
   return value.replace(/^\s*\[\[CALM\]\]\s*/, "").trim();
 }
 
-// 房间配置（人设 / 专属记忆 / 音色）：由前端进入房间时一次性读取并缓存，
+// 房间配置（客户填写的身份称呼 / 专属回忆 / 音色）：由前端进入房间时一次性读取并缓存，
 // 每轮对话随请求直接传来，服务端不再逐句查库，省掉一次数据库往返延迟。
-type RoomConfig = { systemPrompt: string; memories: string; voiceId: string };
+type RoomConfig = { relationship: string; memories: string; voiceId: string };
 
 function parseRoomConfig(value: unknown): RoomConfig {
   const source = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
   return {
-    systemPrompt: typeof source.systemPrompt === "string" ? source.systemPrompt : "",
+    relationship: typeof source.relationship === "string" ? source.relationship : "",
     memories: typeof source.memories === "string" ? source.memories : "",
     voiceId: typeof source.voiceId === "string" ? source.voiceId : "",
   };
@@ -85,13 +85,9 @@ export async function POST(request: Request) {
   }
   const history = sanitizeHistory(body.history);
 
-  // 配置直接取自前端缓存，不再查库；缺失时回落到内置亲人人设与默认音色。
+  // 配置直接取自前端缓存（客户自己填写的身份称呼与专属经历），不再查库。
   const config = parseRoomConfig(body.config);
-  const memory = config.memories.trim();
-  const memoryBlock = memory
-    ? `\n\n【这位亲人的专属记忆与特殊经历】\n${memory}\n请像老家人一样，自然地、不经意地在聊天里多提到这些共同往事、乳名和口头禅，切忌生硬罗列。`
-    : "";
-  const systemPrompt = (config.systemPrompt.trim() || DEFAULT_SYSTEM_PROMPT) + memoryBlock;
+  const systemPrompt = buildSystemPrompt(config.relationship, config.memories);
   const voiceId = config.voiceId.trim();
 
   const encoder = new TextEncoder();

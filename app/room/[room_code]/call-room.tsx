@@ -108,8 +108,8 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const playResolveRef = useRef<(() => void) | null>(null);
   const localStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const historyRef = useRef<ChatTurn[]>([]);
-  // 房间配置缓存（人设 / 专属记忆 / 音色）：进入房间时读一次，之后随每轮请求上传，避免逐句查库。
-  const roomConfigRef = useRef<{ systemPrompt: string; memories: string; voiceId: string } | null>(null);
+  // 房间配置缓存（客户填写的身份称呼 / 专属回忆 / 音色）：进入房间时读一次，之后随每轮请求上传。
+  const roomConfigRef = useRef<{ relationship: string; memories: string; voiceId: string } | null>(null);
 
   // 麦克风 + VAD
   const micOnRef = useRef(false);
