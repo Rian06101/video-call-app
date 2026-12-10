@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { callRoomRpc, requireAdmin } from "@/lib/api";
+import { warmAvatarRoom } from "@/lib/avatar";
 import { randomInt } from "crypto";
 
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -53,6 +54,8 @@ export async function POST(request: Request) {
         p_system_prompt: "",
         p_avatar_url: avatarUrl,
       });
+      // 有头像时顺带让 4090 引擎预生成数字人特征，客户进房即可直接出画面。
+      if (avatarUrl) await warmAvatarRoom(room.room_code, avatarUrl);
       return NextResponse.json({ room });
     } catch (error) {
       lastError = error instanceof Error ? error : new Error("创建房间失败");

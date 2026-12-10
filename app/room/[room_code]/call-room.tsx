@@ -11,6 +11,8 @@ type Phase = "loading" | "profile" | "live" | "blocked";
 // 通话中的语音状态：idle=待机（麦克风关闭），listening=听客户说，thinking=思考中，speaking=亲人说话。
 type CallState = "idle" | "listening" | "thinking" | "speaking";
 type ChatTurn = { role: "user" | "assistant"; content: string };
+// 数字人代理接口的返回结构。
+type AvatarApiResult = { ok?: boolean; ready?: boolean; wsUrl?: string; pending?: boolean; error?: string };
 
 const BLOCKED = INVALID_LINK_MESSAGE;
 // 接听后延迟多久开启本地小窗，先让收音启动，避免抢占资源。
@@ -35,6 +37,10 @@ const VAD_START_FRAMES = 3;
 const SILENCE_MS = 650;
 // 单句最长录音时长，防止误触发导致超长录音。
 const MAX_UTTERANCE_MS = 15000;
+
+// 数字人：进房后轮询引擎是否就绪（首次需要预处理照片），就绪后用 WebSocket 接收 JPEG 帧。
+const AVATAR_POLL_MS = 2500;
+const AVATAR_POLL_MAX = 60;
 
 const STATUS_TEXT: Record<CallState, string> = {
   idle: "麦克风已关闭",
@@ -131,6 +137,8 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const [profileRelationship, setProfileRelationship] = useState("");
   const [profileMemories, setProfileMemories] = useState("");
   const [profileError, setProfileError] = useState("");
+  // 数字人视频流是否已出画面（false 时保持呼吸头像，绝不阻塞通话）。
+  const [avatarStreamOn, setAvatarStreamOn] = useState(false);
 
   const audioRef = useRef<HTMLAudioElement>(null);
   const localVideoRef = useRef<HTMLVideoElement>(null);
@@ -173,6 +181,16 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   const streamAbortRef = useRef<AbortController | null>(null);
   // 对话轮次代次号：打断/新一轮会自增，用于让被打断的旧轮次不再改动状态。
   const turnGenRef = useRef(0);
+
+  // 数字人：WebSocket 帧通道、画布、就绪状态与逐句送音驱动。
+  const avatarCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const avatarWsRef = useRef<WebSocket | null>(null);
+  const avatarPollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const avatarStopRef = useRef(false);
+  const avatarReadyRef = useRef(false);
+  const avatarFailedRef = useRef(false);
+  const avatarDrawingRef = useRef(false);
+  const avatarSpeakChainRef = useRef<Promise<void>>(Promise.resolve());
 
   // 录音能力只在浏览器端探测（服务端与首帧固定为 false），避免 SSR 与客户端不一致。
   const canRecord = useSyncExternalStore(
@@ -278,13 +296,13 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
   // 离开页面时兜底释放 VAD、播放队列与本地摄像头。
   useEffect(() => {
     const el = audioRef.current;
-    return () => {
-      closedRef.current = true;
+    return () => {      closedRef.current = true;
       clearTimers();
       finishUtterance(true);
       teardownAudio();
       streamAbortRef.current?.abort();
       interruptPlayback();
+      stopAvatar(true);
       if (el) {
         el.pause();
         el.removeAttribute("src");
@@ -292,6 +310,22 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       localStreamRef.current?.getTracks().forEach((track) => track.stop());
       localStreamRef.current = null;
     };
+  }, []);
+
+  // 接通后启动数字人：后台预热过则 1~3 秒出画面，否则保持呼吸头像，绝不影响通话。
+  useEffect(() => {
+    if (!connected || phase !== "live") return;
+    startAvatar();
+    return () => stopAvatar(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connected, phase, room?.avatar_url]);
+
+  // 关闭/切走页面时，尽力通知引擎释放显存（keepalive 提高移动端成功率）。
+  useEffect(() => {
+    const onHide = () => stopAvatar(true);
+    window.addEventListener("pagehide", onHide);
+    return () => window.removeEventListener("pagehide", onHide);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   function clearTimers() {
@@ -667,8 +701,10 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
           } catch {
             continue;
           }
-          if (event.type === "audio" && event.audio) enqueueAudio(event.audio);
-          else if (event.type === "done" && typeof event.reply === "string") reply = event.reply;
+          if (event.type === "audio" && event.audio) {
+            enqueueAudio(event.audio);
+            sendAvatarSpeak(event.audio);
+          } else if (event.type === "done" && typeof event.reply === "string") reply = event.reply;
           else if (event.type === "error") setErrorMsg(event.message || "生成回复失败");
         }
       }
@@ -751,6 +787,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     }
     playResolveRef.current?.();
     playResolveRef.current = null;
+    flushAvatar();
     refreshState();
   }
 
@@ -790,6 +827,185 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
       if (micOnRef.current) stopMic();
     } else if (canRecord) {
       void startMic();
+    }
+  }
+
+  // ===== 实时数字人（MuseTalk on 4090）=====
+  // 调用同源代理 /api/avatar，由服务端转发到引擎；任何一步失败都只降级不报错。
+
+  async function avatarApi(
+    payload: Record<string, unknown>,
+    timeoutMs = 15000,
+  ): Promise<AvatarApiResult | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch("/api/avatar", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      return (await response.json().catch(() => null)) as AvatarApiResult | null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // 请求引擎准备该房间的数字人（后台建卡时通常已预热，这里多为秒开）。
+  function startAvatar(attempt = 0) {
+    const photoUrl = room?.avatar_url ?? "";
+    if (!photoUrl || avatarStopRef.current || avatarFailedRef.current) return;
+    void (async () => {
+      const init = await avatarApi({ action: "init", roomId: roomCode, photoUrl }, 12000);
+      if (avatarStopRef.current) return;
+      if (init?.ok) {
+        pollAvatar(0);
+        return;
+      }
+      // 引擎可能还在预热，稍后重试；未配置或彻底失败则静默保持呼吸头像。
+      if (!init || init.error !== "avatar_not_configured") {
+        if (attempt < 2) {
+          avatarPollRef.current = setTimeout(() => startAvatar(attempt + 1), 5000);
+        }
+      }
+    })();
+  }
+
+  // 轮询引擎是否已生成好会话；就绪后立刻建立视频 WebSocket。
+  function pollAvatar(attempt: number) {
+    if (avatarStopRef.current || avatarFailedRef.current || attempt >= AVATAR_POLL_MAX) return;
+    avatarPollRef.current = setTimeout(
+      () => {
+        void (async () => {
+          const status = await avatarApi({ action: "status", roomId: roomCode }, 8000);
+          if (avatarStopRef.current) return;
+          if (status?.ready && status.wsUrl) {
+            connectAvatar(status.wsUrl);
+            return;
+          }
+          pollAvatar(attempt + 1);
+        })();
+      },
+      attempt === 0 ? 800 : AVATAR_POLL_MS,
+    );
+  }
+
+  // 把 JPEG 帧画到全屏画布；上一帧没画完时直接丢帧，保证低延迟。
+  function drawAvatarFrame(blob: Blob) {
+    if (avatarDrawingRef.current || avatarStopRef.current) return;
+    if (!avatarCanvasRef.current) return;
+    avatarDrawingRef.current = true;
+    const paint = (source: ImageBitmap | HTMLImageElement, release?: () => void) => {
+      const target = avatarCanvasRef.current;
+      if (target && !avatarStopRef.current) {
+        if (target.width !== source.width) target.width = source.width;
+        if (target.height !== source.height) target.height = source.height;
+        target.getContext("2d")?.drawImage(source, 0, 0);
+        if (!avatarReadyRef.current) {
+          avatarReadyRef.current = true;
+          setAvatarStreamOn(true);
+        }
+      }
+      release?.();
+    };
+    if (typeof createImageBitmap === "function") {
+      void createImageBitmap(blob)
+        .then((bitmap) => paint(bitmap, () => bitmap.close()))
+        .catch(() => undefined)
+        .finally(() => {
+          avatarDrawingRef.current = false;
+        });
+    } else {
+      const url = URL.createObjectURL(blob);
+      const image = new Image();
+      image.onload = () => {
+        paint(image);
+        URL.revokeObjectURL(url);
+        avatarDrawingRef.current = false;
+      };
+      image.onerror = () => {
+        URL.revokeObjectURL(url);
+        avatarDrawingRef.current = false;
+      };
+      image.src = url;
+    }
+  }
+
+  function connectAvatar(wsUrl: string) {
+    if (avatarStopRef.current) return;
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(wsUrl);
+    } catch {
+      avatarFailedRef.current = true;
+      return;
+    }
+    avatarWsRef.current = socket;
+    socket.binaryType = "blob";
+    socket.onmessage = (event) => {
+      if (!(event.data instanceof Blob)) return;
+      drawAvatarFrame(event.data);
+    };
+    socket.onerror = () => {
+      if (!avatarStopRef.current) avatarFailedRef.current = true;
+    };
+    socket.onclose = () => {
+      if (avatarWsRef.current === socket) avatarWsRef.current = null;
+      avatarReadyRef.current = false;
+      if (!avatarStopRef.current) {
+        avatarFailedRef.current = true;
+        setAvatarStreamOn(false);
+      }
+    };
+  }
+
+  // 逐句把 TTS 音频送给引擎驱动对口型（串行链保证句子顺序）。
+  function sendAvatarSpeak(audio: string) {
+    if (!avatarReadyRef.current || avatarFailedRef.current) return;
+    avatarSpeakChainRef.current = avatarSpeakChainRef.current
+      .then(async () => {
+        if (!avatarReadyRef.current || avatarFailedRef.current) return;
+        await avatarApi({ action: "speak", roomId: roomCode, audio }, 20000);
+      })
+      .catch(() => undefined);
+  }
+
+  // 打断时清空引擎里还没说完的音频，让口型立刻停下。
+  function flushAvatar() {
+    if (!avatarReadyRef.current) return;
+    void avatarApi({ action: "flush", roomId: roomCode }, 6000);
+  }
+
+  // 释放：关 WebSocket，并视情况通知引擎释放该房间显存。
+  function stopAvatar(closeRemote: boolean) {
+    avatarStopRef.current = true;
+    avatarReadyRef.current = false;
+    setAvatarStreamOn(false);
+    if (avatarPollRef.current) {
+      clearTimeout(avatarPollRef.current);
+      avatarPollRef.current = null;
+    }
+    const socket = avatarWsRef.current;
+    avatarWsRef.current = null;
+    try {
+      socket?.close();
+    } catch {
+      /* ignore */
+    }
+    if (closeRemote) {
+      try {
+        void fetch("/api/avatar", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "close", roomId: roomCode }),
+          keepalive: true,
+        }).catch(() => undefined);
+      } catch {
+        /* ignore */
+      }
     }
   }
 
@@ -872,6 +1088,7 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
     finishUtterance(true);
     teardownAudio();
     interruptPlayback();
+    stopAvatar(true);
     const el = audioRef.current;
     if (el) {
       el.pause();
@@ -920,6 +1137,8 @@ export default function CallRoom({ roomCode }: { roomCode: string }) {
         avatarUrl={room?.avatar_url ?? ""}
         callState={callState}
         connected={connected}
+        avatarStreamOn={avatarStreamOn}
+        canvasRef={avatarCanvasRef}
       />
 
       {/* 顶部居中：极简倒计时 */}
@@ -1167,10 +1386,14 @@ const AvatarStage = memo(function AvatarStage({
   avatarUrl,
   callState,
   connected,
+  avatarStreamOn,
+  canvasRef,
 }: {
   avatarUrl: string;
   callState: CallState;
   connected: boolean;
+  avatarStreamOn: boolean;
+  canvasRef: React.RefObject<HTMLCanvasElement | null>;
 }) {
   const speaking = callState === "speaking";
   const activeBars = callState === "listening" || speaking;
@@ -1179,7 +1402,23 @@ const AvatarStage = memo(function AvatarStage({
 
   return (
     <div className="absolute inset-0 z-0 flex flex-col items-center justify-center overflow-hidden bg-gradient-to-b from-slate-900 via-slate-950 to-black">
-      <div className="relative flex h-[60vmin] max-h-80 w-[60vmin] max-w-80 items-center justify-center">
+      {/* 数字人实时画面：WebSocket 下发的 JPEG 帧绘制到全屏画布，未就绪时保持下方呼吸头像 */}
+      <canvas
+        ref={canvasRef}
+        className={`pointer-events-none absolute inset-0 h-full w-full object-cover transition-opacity duration-700 ${
+          avatarStreamOn ? "opacity-100" : "opacity-0"
+        }`}
+      />
+      {avatarStreamOn ? (
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-56 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
+      ) : null}
+      <div
+        className={
+          avatarStreamOn
+            ? "hidden"
+            : "relative flex h-[60vmin] max-h-80 w-[60vmin] max-w-80 items-center justify-center"
+        }
+      >
         {/* 说话时的柔和呼吸光圈 */}
         {speaking ? (
           <>
@@ -1192,7 +1431,6 @@ const AvatarStage = memo(function AvatarStage({
             speaking ? "border-emerald-300/70" : "border-white/15"
           } ${idleBreathing ? "animate-[avatar-breathe_4.5s_ease-in-out_infinite]" : ""}`}
         >
-          {/* TODO: 后续实时换脸视频流渲染区（在此处挂载新的数字人/换脸 <video>，就绪前保持下方头像） */}
           {avatarUrl ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img src={avatarUrl} alt="亲人头像" className="h-full w-full object-cover" />
@@ -1204,7 +1442,13 @@ const AvatarStage = memo(function AvatarStage({
         </div>
       </div>
 
-      <div className="mt-8 flex flex-col items-center gap-3">
+      <div
+        className={
+          avatarStreamOn
+            ? "absolute inset-x-0 bottom-24 z-10 flex flex-col items-center gap-3"
+            : "mt-8 flex flex-col items-center gap-3"
+        }
+      >
         {connected ? (
           <>
             <WaveBars active={activeBars} speaking={speaking} />
